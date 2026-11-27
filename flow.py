@@ -64,6 +64,18 @@
     启动时升降回零(升上限位钉停)一次,此后每轮第2推联动升限位自动重对齐。
     异常停线时给裁剪机构发全停(stop);软停则让当前动作自然走完。
 
+  - 裁剪机构测试(start(only="cutter"),2026-11-25,网页「✂ 裁剪机构测试」):
+    机械臂停用/不参与时单测机构。**编排代码一行不改** —— 仍是
+    _loop_left_cutter / _loop_right、令牌、后台升降/推①/推②线程、料仓
+    校验、轮次/软停/单步确认,只是两条臂线程换成 SimArmLoop: 凡"碰臂/
+    相机"的原语(play_action 的关节段、视觉吸取、夹爪整形、对准闸门、回
+    观察位)按"最近几次实拍里同一步的耗时中位数"睡过去占位
+    (flow_runlog.build_arm_timing),机器人对象换成一碰就报错的替身
+    (_SimRobot)。于是机构在该动的时刻动: 升降到中间点要等右臂"取走"、
+    推①要等左臂"放好第1摞"且升降到位、推②完成置 FILLED 放行右臂 ——
+    时序与真实流水线逐拍一致。吸盘电磁阀默认也只占位(勾"同步动作"才真动)。
+    不需要连机器人/相机;前置检查只查裁剪机构(readiness_cutter_test)。
+
 用户只需要在网页上"添加动作"(记录路点)和"记录对准参考",
 本文件不接触任何具体点位。
 
@@ -303,6 +315,12 @@ class Handoff:
 # 单臂循环
 # ===========================================================================
 class ArmLoop:
+    # 真跑: 不加标记。裁剪机构测试用子类 SimArmLoop(SIM=True): 动作日志行
+    # 带〔臂占位〕前缀、action 事件 mode="sim" —— 事后翻日志分得清哪些
+    # "臂动作"其实只是按时长睡了一觉
+    SIM = False
+    SIM_TAG = ""
+
     def __init__(self, runner: "FlowRunner", arm: str):
         self.runner = runner
         self.robot: TianlianRobot = runner.robot
@@ -552,11 +570,12 @@ class ArmLoop:
                          "按示教关节回放")
             else:
                 off = np.asarray(self._gate_offset, float)
+        tag = self.SIM_TAG          # 真跑=空串;裁剪机构测试=〔臂占位〕
         self.set_phase(name)
-        self.say((f"{name}{bin_txt}: 重锚回放 {len(wps)} 点"
+        self.say((f"{tag}{name}{bin_txt}: 重锚回放 {len(wps)} 点"
                   f"(闸门Δ={np.round(off * 1000.0, 1).tolist()}mm)")
                  if off is not None else
-                 (f"{name}{bin_txt}: 回放 {len(wps)} 个路点"
+                 (f"{tag}{name}{bin_txt}: 回放 {len(wps)} 个路点"
                   + (f"(真空{ '吸' if vac['event'] == 'grab' else '断'}"
                      f" @ {vac.get('at', 'end')})" if vac else "")))
 
@@ -567,7 +586,8 @@ class ArmLoop:
                "waypoints": len(wps),
                "bin": (bin if dual else None),
                "wp_range": (list(wp_range) if wp_range is not None else None),
-               "mode": "reanchor" if off is not None else "joint",
+               "mode": ("sim" if self.SIM else
+                        "reanchor" if off is not None else "joint"),
                "startup_shift_mm": ([round(float(v) * 1000.0, 2)
                                      for v in self._startup_delta]
                                     if shifted is not None else None),
@@ -655,7 +675,7 @@ class ArmLoop:
             self._gate_offset = None             # 消费掉,不串到下一周期
             rec.update(status="ok", duration_s=round(time.monotonic() - m0, 3),
                        t_end=flow_runlog.iso(), pose_end=self._pose_snap())
-            self.say(f"{name}: 完成 {rec['duration_s']}s"
+            self.say(f"{name}: {tag}完成 {rec['duration_s']}s"
                      f"(speed {speed}%)")
         except BaseException as e:               # 记下失败动作再原样上抛
             if off is not None and isinstance(e, RobotError):
@@ -2246,6 +2266,224 @@ class ArmLoop:
         }
 
 
+# ===========================================================================
+# 裁剪机构测试的臂替身(2026-11-25): 编排不变,只换"碰硬件"的原语
+# ===========================================================================
+# 无实拍样本的动作/回观察位按这些默认值占位(实拍示教动作大致 1.4~2s/点)
+SIM_DEFAULT_S_PER_WP = 1.5
+SIM_DEFAULT_OBS_S = 3.0
+SIM_DEFAULT_VALVE_S = 0.4
+_SIM_PICK_TXT = {
+    "scan": "① 物料检测(取帧→YOLO+深度)",
+    "pick_hovermove": "①+ 回放悬停位",
+    "pick_hover": "② 移到物料上方",
+    "pick_descend": "③ 下降",
+    "pick_press": "③ 下压",
+}
+
+
+class _SimRobot:
+    """裁剪机构测试里的"机械臂替身": 任何属性访问都报错。测试中编排代码
+    只应走 SimArmLoop 的占位原语;哪条(日后新加的)代码路径漏了占位而直接
+    碰 self.robot,到这里立刻炸出来停测 —— 而不是对停用的臂下发指令。"""
+
+    def __init__(self, arm: str):
+        self._arm = arm
+
+    def __getattr__(self, name):
+        raise RuntimeError(
+            f"裁剪机构测试: 机械臂不参与,却触发了未做占位的臂调用 "
+            f"{self._arm}.{name} —— 该步骤需要先在 SimArmLoop 里补占位")
+
+
+class _SimPlan:
+    """一个 play_action 的占位预算: budget 秒按路点数分摊给各关节段
+    (真运动可能因路点等待被切成多段,每段分到对应路点份数)。"""
+    __slots__ = ("budget", "n")
+
+    def __init__(self, budget: float, n: int):
+        self.budget, self.n = float(budget), int(n)
+
+    def take(self, k: int) -> float:
+        return self.budget * k / self.n if self.n else 0.0
+
+
+def _vac_fires(at, base: int, tail: bool, n: int) -> bool:
+    """动作真空触发在本段是否生效 —— 与 ArmLoop.play_action 里 cut/fire
+    的算法逐条对应(at=start/end/绝对路点号;base=段起点,n=段内路点数,
+    tail=是否末段)。占位预算靠它判断要不要扣掉段内真空那段时长。"""
+    if at == "start":
+        cut = -1 if base == 0 else n
+    elif at == "end":
+        cut = (n - 1) if tail else n
+    else:
+        k = int(at)
+        cut = k - base if base <= k < base + n else n
+    return cut <= n - 1
+
+
+class SimArmLoop(ArmLoop):
+    """裁剪机构测试用的臂线程: 继承真实 ArmLoop,循环体/令牌/真等待/真空
+    计数/轮次/日志全部原样跑,**只覆盖碰臂与相机的原语**:
+
+      _traj / _traj_reanchor   关节段 → 按本动作的占位预算睡(按路点数分摊)
+      scan_and_pick            视觉吸取 → 按实拍 phase 序列逐段睡,吸取窗口
+                               走真实 runner.vacuum(占位或真动阀)
+      post_grip                夹爪整形 → 只等配置的 wait_s(不发夹爪指令)
+      align_gate               对准闸门 → 不测码不修正,放行且不留 Δ锚
+      _goto_obs_pose           启动PBVS 回观察位 → 占位
+      _pose_snap               位姿快照 → None(臂没动,没有可信位姿)
+      robot = _SimRobot        漏网的原语一旦碰它立刻报错停测
+
+    占位时长取自 runner.timing(最近几次实拍各步耗时中位数,见
+    flow_runlog.build_arm_timing)。等令牌/等推杆回位这些**真等待不占位**
+    —— 它们由机构的真动作和令牌当场决定,所以机构的时序是真的: 升降降
+    中间点要等右臂"取走",推①要等左臂"放好第1摞",推②完成才置 FILLED。"""
+
+    SIM = True
+    SIM_TAG = "〔臂占位〕"
+
+    def __init__(self, runner: "FlowRunner", arm: str):
+        super().__init__(runner, arm)
+        self.robot = _SimRobot(arm)
+        self._plan: _SimPlan | None = None     # 当前 play_action 的占位预算
+        self._defaulted: set = set()           # 已提示过"无实拍样本"的键
+
+    # ------------------------------------------------------------ 占位睡眠
+    def _sim_sleep(self, seconds: float) -> float:
+        """占位睡眠(可软停)。不在这里查单步确认 —— 确认门在每段占位的
+        开头查一次(与真运动每个 _traj/move_target 开头查一次同义)。"""
+        total = max(0.0, float(seconds))
+        t0 = time.monotonic()
+        while True:
+            left = total - (time.monotonic() - t0)
+            if left <= 0:
+                break
+            if self.runner.abort_event.is_set():
+                raise _Abort()
+            time.sleep(min(0.1, left))
+        return time.monotonic() - t0
+
+    def _sim_move(self, seconds: float, speed: int, name: str, n_pts: int):
+        d = self._sim_sleep(seconds)
+        self.runner.runlog.event(
+            "move", self.arm, name=name, move_kind="sim", speed_pct=speed,
+            seg_points=n_pts, duration_s=round(d, 3), attempts=1, ok=True,
+            sim=True)
+
+    # ------------------------------------------------------------ 动作回放
+    def play_action(self, name: str, reanchor: bool = False,
+                    wp_range=None, bin: str | None = None):
+        # 真实 play_action 原样执行(空动作/空分段的跳过语义、路点等待、
+        # 真空触发、事件记录都在里面);这里只在进门时备好占位预算
+        self._plan = self._sim_plan(name, wp_range, bin)
+        try:
+            return super().play_action(name, reanchor=reanchor,
+                                       wp_range=wp_range, bin=bin)
+        finally:
+            self._plan = None
+
+    def _sim_plan(self, name, wp_range, bin) -> _SimPlan | None:
+        """占位预算 = 实拍中位耗时 − 路点等待 − 段内真空。后两样在真实
+        play_action 里本来就会真睡/走 runner.vacuum,而实拍耗时里已经
+        含了它们 —— 不扣就重复计。动作空/分段空 → None(真实代码自己跳过)。"""
+        act = self.runner.cfg["arms"][self.arm]["actions"][name]
+        bin = bin or self._cur_bin(name)
+        wps = self._effective_wps(act, bin)
+        base, tail = 0, True
+        if wp_range is not None:
+            a, b = wp_range
+            base = int(a)
+            wps = wps[base:] if b is None else wps[base:int(b)]
+            tail = b is None
+        if not wps:
+            return None
+        dual = bin == "R" or (self._bins_on()
+                              and name in flow_store.BIN_ACTIONS)
+        budget = self.runner.timing_action(self, name, wp_range,
+                                           bin if dual else None, len(wps))
+        budget -= sum(float(w.get("wait_s") or 0) for w in wps)
+        vac = act.get("vacuum") or None
+        if vac and _vac_fires(vac.get("at", "end"), base, tail, len(wps)):
+            budget -= self.runner.timing_vacuum(self, vac["event"])
+        return _SimPlan(budget, len(wps))
+
+    def _traj(self, wps: list, speed: int, name: str):
+        self.check_abort()                  # 与真运动同位置: 软停/单步确认
+        plan = self._plan
+        if plan is None:
+            raise RuntimeError("裁剪机构测试: 关节段出现在 play_action 之外,"
+                               "没有占位预算 —— 该步骤需要先补占位")
+        self._sim_move(plan.take(len(wps)), speed, name, len(wps))
+
+    def _traj_reanchor(self, wps: list, speed: int, name: str, off):
+        self._traj(wps, speed, name)        # 闸门不放行修正 → 实际不会带 Δ锚
+
+    def move_target(self, pos_m, rpy_deg, name="move", **kw):
+        raise RuntimeError(f"裁剪机构测试: 出现预算外的笛卡尔运动 {name} "
+                           "—— 该步骤需要先补占位")
+
+    def _pose_snap(self):
+        return None                         # 臂没动,没有可信位姿可记
+
+    # ------------------------------------------------------------ 视觉吸取
+    def scan_and_pick(self, from_current: bool = False):
+        """视觉吸取占位: 按实拍出现最多的 phase 序列逐段睡(①检测→②物料
+        上方→③下压),末尾的吸取窗口走真实 runner.vacuum(模式/保持时长
+        沿用『物料检测』页配置;阀是否真动看测试的"吸盘阀同步动作")。"""
+        pcfg = pick_store.load_config()
+        for phase, med in self.runner.timing_pick(self):
+            self.set_phase(phase)
+            if phase != "scan":             # 真运动段才有段边界确认
+                self.check_abort()
+            self.say(f"{_SIM_PICK_TXT.get(phase, phase)}: {self.SIM_TAG}"
+                     f"{med:.2f}s")
+            self._sim_sleep(med)
+        self.runner.runlog.event("scan", self.arm, sim=True, rows=0,
+                                 note="裁剪机构测试: 未取帧,按实拍耗时占位")
+        self.set_phase("pick_grab")
+        self.runner.vacuum(self, "grab", vac=pcfg.get("vacuum"),
+                           hold_s=float(pcfg.get("hold_s", 2.0)))
+
+    # ------------------------------------------------------------ 其它原语
+    def post_grip(self, slot: str):
+        g = ((self.runner.cfg["arms"][self.arm].get("post_grippers")
+              or {}).get(slot)) or {}
+        if not g.get("enabled"):
+            return
+        wait = float(g.get("wait_s", 1.0))
+        self.say(f"夹爪整形[{slot}]: {self.SIM_TAG}开口→"
+                 f"{float(g.get('position', 300)):g},等 {wait:g}s(不发指令)")
+        self.runner._sleep_abort(wait)
+
+    def align_gate(self, which: str = "align",
+                   where: str | None = None) -> dict:
+        """测试不测码: 臂没有"站到观察位"这回事,自然无从测起。放行且
+        不留 Δ锚;返回档位 "sim",_gate_or_skip 不会据此做启动PBVS定标。"""
+        self._gate_offset = None
+        slot = self.runner.cfg["arms"][self.arm].get(which) or {}
+        where = where or ("中间件" if which == "align" else "料仓")
+        if slot.get("enabled", True) and \
+                self.runner.cfg["gate"].get("mode") != "off":
+            self.say(f"闸门[{where}]: {self.SIM_TAG}测试不测码不修正,直接放行")
+        self.runner.runlog.event("gate_skip", self.arm, which=which,
+                                 reason="arm_sim")
+        return {"tier": "sim", "sim": True}
+
+    def _goto_obs_pose(self, which: str, where: str,
+                       obs: dict | None = None) -> None:
+        if obs is None:
+            obs = (self.runner.cfg["arms"][self.arm].get(which)
+                   or {}).get("obs_pose") or {}
+        self.set_phase("pbvs_goto_obs")
+        self.check_abort()
+        d = self.runner.timing_obs(self)
+        self.say(f"启动PBVS[{where}]: {self.SIM_TAG}回观察位"
+                 f"({obs.get('note') or '记录位'}) {d:.2f}s"
+                 " —— 到位即测,请勿按停止")
+        self._sim_move(d, speed_store.get_speed(self.arm), "pbvs_obs", 1)
+
+
 def _set_vacuum_valve(runner, on: bool, vac: dict):
     """左臂吸盘电磁阀 —— **2026-11-13 硬件已接,实装**。
 
@@ -2298,14 +2536,29 @@ class FlowRunner:
         self._round_prev_end: float | None = None
         self._cut_steps: deque = deque(maxlen=80)   # 机构步账本(轮次取数)
         self._round_lock = threading.Lock()
+        # 裁剪机构测试(start(only="cutter"),2026-11-25): 机械臂不动作,臂步
+        # 按最近实拍节拍占位,只有升降/推杆真动。
+        #   arm_sim    本次运行是否为测试(跑完在 _finish 复位)
+        #   valve_real 测试中吸盘电磁阀是否真动(默认只占位)
+        #   timing     占位节拍(flow_runlog.build_arm_timing,仅测试时有)
+        self.arm_sim = False
+        self.valve_real = False
+        self.timing: dict = {}
+        self._sim_warnings: list = []         # 测试的就绪提示(启动日志里复述)
 
     # ------------------------------------------------------------ 生命周期
-    def start(self, robot: TianlianRobot, *, step_mode: bool = False,
-              only: str | None = None, rounds: int | None = None) -> dict:
+    def start(self, robot: TianlianRobot | None, *, step_mode: bool = False,
+              only: str | None = None, rounds: int | None = None,
+              valve_real: bool = False) -> dict:
         """only: None=双臂连续 / "left"|"right"=单臂测试(只跑 1 个循环
         自动停,不等另一臂的令牌 —— 检查也只查该臂的前置项)。
         rounds: None/0=连续不限轮 / N=每臂跑满 N 个循环后整线自动停
-        (左臂放完第 N 件即停;右臂把第 N 件送完料仓才停)。"""
+        (左臂放完第 N 件即停;右臂把第 N 件送完料仓才停)。
+        only="cutter"(2026-11-25): 裁剪机构测试 —— 双臂都不动作(各步按
+        最近实拍节拍占位),只有升降/推杆按流水线真实时序运动;编排/令牌/
+        轮次/软停/单步确认与正式运行完全同一段代码(臂线程=SimArmLoop)。
+        robot 可为 None(不需要连机器人,也不碰相机);前置只查裁剪机构。
+        valve_real: 测试中吸盘电磁阀是否同步真动(默认只占位)。"""
         if self._running:
             raise FlowError("流水线已在运行")
         if rounds is None or rounds == 0:
@@ -2313,17 +2566,24 @@ class FlowRunner:
         elif (not isinstance(rounds, int) or isinstance(rounds, bool)
                 or not 1 <= rounds <= 999):
             raise FlowError("rounds 需为 1~999 的整数(0/None=连续不限轮)")
-        only_arm = {"left": "armleft", "right": "armright",
-                    None: None}.get(only)
-        if only is not None and only_arm is None:
-            raise FlowError(f'only 只能是 "left"/"right",收到 {only!r}')
+        arm_sim = only == flow_runlog.SIM_RUN_ONLY      # 裁剪机构测试
+        only_arm = (None if arm_sim else
+                    {"left": "armleft", "right": "armright", None: None}.get(only))
+        if only is not None and only_arm is None and not arm_sim:
+            raise FlowError(f'only 只能是 "left"/"right"/"cutter",收到 {only!r}')
         cfg = flow_store.load_config()
-        rd = flow_store.readiness(cfg, only=only_arm)
+        rd = (flow_store.readiness_cutter_test(cfg) if arm_sim
+              else flow_store.readiness(cfg, only=only_arm))
         if rd["missing"]:
             raise FlowError("前置检查未通过: " + ";".join(rd["missing"]))
 
         self.robot = robot
         self.cfg = cfg
+        self.arm_sim = arm_sim
+        self.valve_real = bool(valve_real) and arm_sim
+        self.timing = (flow_runlog.build_arm_timing(
+            pipeline=flow_store.active_flow()) if arm_sim else {})
+        self._sim_warnings = list(rd.get("warnings") or [])
         # 裁剪机构方案: 构建客户端(懒连接,SIM=sim 不连真机);
         # 左臂循环切 _loop_left_cutter,中心互斥整体停用
         self.cutter = None
@@ -2339,8 +2599,8 @@ class FlowRunner:
         self._round_prev_end = None
         self._cut_steps.clear()
         self.runlog = flow_runlog.RunLogger(
-            tag={"armleft": "left", "armright": "right"}.get(only_arm,
-                                                             "dual"))
+            tag=(flow_runlog.SIM_RUN_ONLY if arm_sim else
+                 {"armleft": "left", "armright": "right"}.get(only_arm, "dual")))
         # 多方案:运行日志落方案名(多方案并存后,翻日志先看是哪套)
         try:
             self.runlog.line(f"流水线方案: {flow_store.active_flow()}")
@@ -2349,13 +2609,18 @@ class FlowRunner:
             pass
         self._run_t0 = time.time()
         try:
-            self._start_arms(cfg, robot, only_arm, step_mode)
+            # 返回 _start_arms 的摘要(gate_mode/only/rounds…;裁剪机构测试另带
+            # arm_sim 与占位节拍来源)。此前这里没有 return,接口恒回 null ——
+            # 前端不读它,补上不影响既有调用
+            return self._start_arms(cfg, robot, only_arm, step_mode)
         except BaseException:
             try:
                 self.runlog.close("启动失败,未起线程")
             except Exception:                       # noqa: BLE001
                 pass
             self.runlog = flow_runlog.NullLogger()
+            self.arm_sim = self.valve_real = False   # 没起来就不算测试在跑
+            self.timing = {}
             raise
 
     def cutter_on(self) -> bool:
@@ -2366,19 +2631,26 @@ class FlowRunner:
         self.handoff = Handoff(self)
         self.handoff.fixture = "EMPTY"
         wanted = [only_arm] if only_arm else ["armleft", "armright"]
-        self.arms = {a: ArmLoop(self, a) for a in wanted}
+        # 裁剪机构测试: 臂线程换 SimArmLoop(碰臂/相机的原语=占位),其余不变
+        cls = SimArmLoop if self.arm_sim else ArmLoop
+        self.arms = {a: cls(self, a) for a in wanted}
         for loop in self.arms.values():
             loop.single_shot = only_arm is not None
             # 单臂测试也吃轮次:填 N=跑 N 循环,留空/0=保持 1 循环旧语义
             loop.max_cycles = (self.rounds or 1) if only_arm else self.rounds
-        self.pick_adapter = self.cameras.as_pick_provider("left")
         # 预热相机: 左臂扫描路(带深度)在 start 时就要用,提前把租约拿到;
-        # 右臂单测用不到左深度,只热右相机彩色(免深度租约)
-        if only_arm == "armright":
-            self.cameras.get(cfg["arms"]["armright"]["cam_role"])
+        # 右臂单测用不到左深度,只热右相机彩色(免深度租约)。
+        # 裁剪机构测试不碰相机: 视觉吸取是占位,用不到取帧适配器;也不取
+        # 深度租约(物料检测页照常可用)
+        if self.arm_sim:
+            self.pick_adapter = None
         else:
-            role = pick_store.load_config().get("cam_role", "left")
-            self.cameras.get(role, need_depth=True)
+            self.pick_adapter = self.cameras.as_pick_provider("left")
+            if only_arm == "armright":
+                self.cameras.get(cfg["arms"]["armright"]["cam_role"])
+            else:
+                role = pick_store.load_config().get("cam_role", "left")
+                self.cameras.get(role, need_depth=True)
         self._running = True
         self.note(f"流水线启动(mode={cfg['gate']['mode']}"
                   f"{', 单步确认' if step_mode else ''}"
@@ -2386,6 +2658,14 @@ class FlowRunner:
                      f"{(self.rounds or 1)}循环" if only_arm else
                      (f", {self.rounds}轮后自动停" if self.rounds else
                       ", 连续")) + ")")
+        if self.arm_sim:
+            self.note("裁剪机构测试: 机械臂全程不动作 —— 左右臂各步按占位"
+                      f"节拍睡过去(节拍来源: "
+                      f"{flow_runlog.timing_brief(self.timing)});升降/推杆"
+                      "按流水线真实时序运动;吸盘电磁阀"
+                      + ("同步真动" if self.valve_real else "只占位不动"))
+            for w in self._sim_warnings:
+                self.note("⚠ " + w)
         self._log_start(cfg, only_arm, step_mode)
         for arm in wanted:
             t = threading.Thread(target=self.arms[arm].run, daemon=True,
@@ -2395,17 +2675,26 @@ class FlowRunner:
         threading.Thread(target=self._watch_threads, daemon=True,
                          name="flow-watch").start()
         return {"ok": True, "gate_mode": cfg["gate"]["mode"],
-                "step_mode": step_mode, "only": only_arm,
-                "rounds": self.rounds}
+                "step_mode": step_mode,
+                "only": (flow_runlog.SIM_RUN_ONLY if self.arm_sim else only_arm),
+                "rounds": self.rounds,
+                "arm_sim": self.arm_sim, "valve_real": self.valve_real,
+                "timing": flow_runlog.timing_brief(self.timing)}
 
     def _log_start(self, cfg: dict, only_arm, step_mode: bool):
         """启动配置快照进运行日志(节拍测算要知道当时跑的是什么)。"""
         sp = speed_store.get_speeds()
+        # 裁剪机构测试册: only="cutter" + sim=True(报告页/节拍统计据此
+        # 把它和实跑区分开,见 flow_runlog.is_arm_sim_run)
         self.runlog.event(
-            "start", None, only=only_arm, step_mode=step_mode,
-            rounds=self.rounds,
+            "start", None,
+            only=(flow_runlog.SIM_RUN_ONLY if self.arm_sim else only_arm),
+            step_mode=step_mode, rounds=self.rounds,
             gate=dict(cfg["gate"]), move=dict(cfg["move"]),
-            safety=dict(cfg.get("safety") or {}), speeds=sp)
+            safety=dict(cfg.get("safety") or {}), speeds=sp,
+            **({"sim": True, "valve_real": self.valve_real,
+                "timing": self._timing_summary()}
+               if self.arm_sim else {}))
         for a in self.arms:
             slot = cfg["arms"][a]
             refs = {}
@@ -2518,6 +2807,8 @@ class FlowRunner:
             return
         self._running = False
         self._threads = []
+        self.arm_sim = False            # 测试标记只属于刚结束的这一次运行
+        self.valve_real = False
         if self.cutter is not None:
             try:
                 self.cutter.close()         # 断开 ws(不动机构,动作已收尾)
@@ -2594,6 +2885,9 @@ class FlowRunner:
             slot = self.cfg["arms"][arm.arm]
             vac = (slot.get("vacuum_grab") if event == "grab"
                    else slot.get("vacuum_release")) or {"mode": "manual"}
+        if self.arm_sim and not (self.valve_real
+                                 and vac.get("mode") == "valve"):
+            return self._vacuum_sim(arm, event, vac, hold)
         m0 = time.monotonic()
         if vac.get("mode") == "valve":
             _set_vacuum_valve(self, event == "grab", vac)
@@ -2617,6 +2911,96 @@ class FlowRunner:
             "vacuum", arm.arm, event=event, mode=vac.get("mode"),
             gripper_position=vac.get("gripper_position"),
             hold_s=hold, duration_s=round(time.monotonic() - m0, 3))
+
+    def _vacuum_sim(self, arm: ArmLoop, event: str, vac: dict, hold: float):
+        """裁剪机构测试的真空占位(阀没勾"同步动作",或夹爪联动/手动模式):
+        不发指令,按 配置保持时长 + 实拍指令往返中位 睡过去。真动阀的
+        分支(测试勾了同步动作)走上面的正式路径,与流水线完全同一段代码。"""
+        mode = vac.get("mode")
+        m0 = time.monotonic()
+        lat = (self.timing_vacuum(arm, event)
+               if mode in ("valve", "gripper") else 0.0)
+        how = {"valve": f"电磁阀 {'通' if event == 'grab' else '断'}",
+               "gripper": f"夹爪联动 pos={vac.get('gripper_position')}"
+               }.get(mode, "手动模式")
+        arm.say(f"真空{event}({how}): {arm.SIM_TAG}占位 "
+                f"{hold + lat:.2f}s(不发指令)")
+        self._sleep_abort(hold + lat)
+        self.runlog.event(
+            "vacuum", arm.arm, event=event, mode=mode,
+            gripper_position=vac.get("gripper_position"), hold_s=hold,
+            duration_s=round(time.monotonic() - m0, 3), sim=True)
+
+    # ------------------------------------------------------------ 占位节拍
+    # 裁剪机构测试专用: SimArmLoop 查"这一步实拍花了多久"(self.timing 由
+    # flow_runlog.build_arm_timing 在 start 时建好;非测试运行为空 dict)
+    def timing_action(self, arm: ArmLoop, name: str, wp_range, bin: str | None,
+                      n_wp: int) -> float:
+        """示教动作占位耗时: 实拍中位。逐级回退 —— 同区间同仓 → 同区间
+        (不分仓) → 整动作同仓 → 整动作;双仓动作本仓一步都没实拍过时,
+        先借**另一仓**同一步的节拍(两条路线长短相近,比默认值靠谱);都没有
+        才每路点默认时长。(借用/默认每个键只提示一次)"""
+        acts = ((self.timing.get("arms") or {}).get(arm.arm)
+                or {}).get("actions") or {}
+        seen = getattr(arm, "_defaulted", None)
+
+        def _say_once(tag: str, msg: str):
+            if seen is not None and tag not in seen:
+                seen.add(tag)
+                arm.say(msg)
+
+        wr = None if wp_range is None else (
+            int(wp_range[0]),
+            None if wp_range[1] is None else int(wp_range[1]))
+        for key in (flow_runlog.action_key(name, wr, bin),
+                    flow_runlog.action_key(name, wr, None),
+                    flow_runlog.action_key(name, None, bin),
+                    flow_runlog.action_key(name, None, None)):
+            if key in acts:
+                return float(acts[key]["med"])
+        if bin in ("L", "R"):
+            other = "R" if bin == "L" else "L"
+            for key in (flow_runlog.action_key(name, wr, other),
+                        flow_runlog.action_key(name, None, other)):
+                if key in acts:
+                    _say_once(
+                        "borrow:" + key,
+                        f"{name}: {arm.SIM_TAG}{'左' if bin == 'L' else '右'}仓"
+                        "这一步无实拍样本,借用"
+                        f"{'右' if other == 'R' else '左'}仓节拍 "
+                        f"{acts[key]['med']:.2f}s")
+                    return float(acts[key]["med"])
+        d = SIM_DEFAULT_S_PER_WP * max(1, int(n_wp or 1))
+        _say_once(flow_runlog.action_key(name, wr, bin),
+                  f"{name}: {arm.SIM_TAG}无实拍样本,按默认 "
+                  f"{SIM_DEFAULT_S_PER_WP:g}s/点 占位 {d:.1f}s")
+        return d
+
+    def timing_vacuum(self, arm: ArmLoop, event: str) -> float:
+        """阀/夹爪指令往返耗时(不含保持窗),实拍中位。"""
+        e = ((((self.timing.get("arms") or {}).get(arm.arm)
+               or {}).get("vacuum") or {}).get(event))
+        return float(e["med"]) if e else SIM_DEFAULT_VALVE_S
+
+    def timing_pick(self, arm: ArmLoop) -> list:
+        """视觉吸取运动段的 [(phase, 实拍中位秒)]: 实拍出现最多的序列;
+        没样本 → 默认 检测/上方/下压 三段。"""
+        p = ((self.timing.get("arms") or {}).get(arm.arm) or {}).get("pick")
+        if p:
+            return list(zip(p["phases"], p["med"]))
+        return [(ph, d) for ph, d in flow_runlog.SIM_DEFAULT_PICK]
+
+    def timing_obs(self, arm: ArmLoop) -> float:
+        """启动PBVS 回观察位的占位耗时。"""
+        o = ((self.timing.get("arms") or {}).get(arm.arm) or {}).get("obs")
+        return float(o["med"]) if o else SIM_DEFAULT_OBS_S
+
+    def _timing_summary(self) -> dict:
+        """start 事件里的节拍来源摘要(翻日志时知道占位时长从哪来)。"""
+        t = self.timing or {}
+        return {"brief": flow_runlog.timing_brief(t), "ok": t.get("ok"),
+                "fallback": t.get("fallback"), "names": t.get("names"),
+                "speeds": t.get("speeds")}
 
     def _sleep_abort(self, s: float):
         t0 = time.time()
@@ -2647,6 +3031,9 @@ class FlowRunner:
             "center_owner": self.handoff.center_owner,
             "cutter": ({"url": self.cutter.url, "sim": self.cutter.sim}
                        if self.cutter is not None else None),
+            # 裁剪机构测试在跑: 网页徽章给臂相位加"(臂占位)"后缀
+            "arm_sim": self.arm_sim,
+            "valve_real": self.valve_real,
             "rounds": self._rounds_brief(),
             "arms": {a: self.arms[a].status() for a in self.arms},
             "log": list(self.log)[-30:],

@@ -2636,7 +2636,10 @@ class FlowAlignBody(BaseModel):
 class FlowStartBody(BaseModel):
     step_mode: bool = False
     arms: str | None = None      # None=双臂连续 / "left"|"right"=单臂测试1循环
+                                 # / "cutter"=裁剪机构测试(臂不动作,只动机构)
     rounds: int | None = None    # None/0=连续不限轮 / N=每臂跑满 N 循环自动停
+    valve_real: bool = False     # 仅 arms="cutter": 吸盘电磁阀同步真动
+                                 # (缺省只按实拍耗时占位,不动阀)
 
 
 def _flow_arm(s: str) -> str:
@@ -3137,17 +3140,21 @@ async def flow_align_fix(body: FlowAlignBody):
 @app.post("/api/flow/start")
 async def flow_start(body: FlowStartBody):
     global _PICK_JOB
-    robot = _pick_robot()
+    # 裁剪机构测试(2026-11-25): 机械臂全程不动作,不需要连机器人、也不碰
+    # 相机(不去抢物料检测页的深度租约) —— 只有升降/推杆按流水线真实时序动
+    cut_test = body.arms == "cutter"
+    robot = None if cut_test else _pick_robot()
     if _PICK_JOB is not None and not _PICK_JOB._done:
         raise _err("一步到位任务运行中,先停止再启动流水线", 409)
-    if body.arms != "right":
+    if body.arms not in ("right", "cutter"):
         # 同进程两个深度客户端会抢同一台相机的租约(hub 一相机一租约):
         # 物料检测页若还持着左相机会话,流水线启动预热必失败(503)。
         # 这里先释放交棒;流水线停止(_finish)会还,物料检测下次扫描自动重建。
         _PICK_PROVIDER.shutdown()
     try:
         out = await _call(_FLOW.start, robot, step_mode=body.step_mode,
-                          only=body.arms, rounds=body.rounds)
+                          only=body.arms, rounds=body.rounds,
+                          valve_real=bool(body.valve_real) and cut_test)
     except FlowError as e:
         raise _err(str(e), 400)
     except DepthError as e:

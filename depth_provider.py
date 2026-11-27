@@ -81,6 +81,7 @@ class DepthSession:
         self._depth_stamp = 0.0
         self._color_n = 0                             # 帧计数(health 算帧率)
         self._depth_n = 0
+        self._t0 = 0.0                                # 会话启动墙钟(帧龄基准)
         self._lease_ok = False
         self._spin_err: str | None = None
         self._node = None
@@ -107,6 +108,19 @@ class DepthSession:
         return (self.is_running and self._spin_err is None
                 and self._spin_thread is not None
                 and self._spin_thread.is_alive())
+
+    def frame_stale(self, max_age: float = 5.0) -> bool:
+        """帧停更检测:会话 alive 但彩色帧龄超限(hub 重启后 DDS 掉匹配)。
+
+        ROS 栈/hub 重启后,本进程的 DDS 订阅会偶发掉匹配不再收帧,而
+        spin 线程仍活、租约心跳仍发,alive 查不出 —— 只有帧龄能暴露
+        (2026-11-27 全天扫描 503"缺彩色、对齐深度"即此:webapp 未重启,
+        10:50 建的会话跨过 10:51 的栈重启后掉匹配)。从未收帧的会话从
+        启动时刻起算,给首帧管线起数秒的余量由调用方超时兜底。"""
+        if not self.is_running:
+            return False
+        ref = self._color_ts or self._t0
+        return ref == 0.0 or time.time() - ref > max_age
 
     # ------------------------------------------------------------- 生命周期
     def start(self, need_depth: bool = True) -> dict:
@@ -214,6 +228,7 @@ class DepthSession:
 
         # 等首帧(hub 6~21fps;对齐深度在授租后要起管线,可能数秒)
         t0 = time.time()
+        self._t0 = t0                               # frame_stale 的起算基准
         while time.time() - t0 < 10.0:
             with self._lock:
                 if self._color is not None and (
@@ -490,9 +505,11 @@ class DepthProvider:
         with self._guard:
             cur = self._session
             if cur is not None and cur.is_running:
-                if cur.role == role and cur.alive:
+                # 帧停也重建(不只是换角色/自旋死):hub/栈重启后 DDS 订阅
+                # 掉匹配,is_running+alive 都还绿,复用即 10s 超时 503。
+                if cur.role == role and cur.alive and not cur.frame_stale():
                     return {"already_running": True, **cur.health()}
-                cur.stop()                            # 换角色/自旋已死:释放重建
+                cur.stop()                            # 换角色/自旋已死/帧停更:释放重建
             ensure_ros_env()
             s = DepthSession(role)
             info = s.start(need_depth=need_depth)

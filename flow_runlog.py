@@ -57,6 +57,8 @@ GET /api/flow/logs/preview):
     summary 汇总(冷启动/稳态均值/右臂净工作均值/左臂一轮均值)。
   export_report_csv(start,end) 同口径 CSV(中文表头,UTF-8 BOM,一行一轮:
   轮周期/左右臂分解/机构步/速度)。
+  裁剪机构测试册(start.only="cutter",臂动作=实拍耗时占位): 甘特/表格照常
+  展示并标名「裁剪机构测试(臂占位)」,但**不计入**上述 KPI(只算实跑)。
   纯读现有 jsonl,不新增落盘;明细日志照常写,供内部排查。
 """
 from __future__ import annotations
@@ -226,6 +228,239 @@ def list_runs() -> list[dict]:
                     "mtime": datetime.fromtimestamp(
                         p.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S")})
     return out
+
+
+# ===========================================================================
+# 臂动作占位节拍(裁剪机构测试,2026-11-25)
+#   第9 Tab「✂ 裁剪机构测试」不动机器人: 升降/推杆按流水线真实时序运动,
+#   左右臂的每一步按"最近几次实跑"同一步的耗时中位数睡过去占位(用户:
+#   "原本流程得等左边放,这里预留的时间从最近几次流水线拿左臂花的时间
+#   占位")。纯读现有 jsonl,不新增落盘。
+# ===========================================================================
+SIM_RUN_ONLY = "cutter"         # 裁剪机构测试册的 start.only(自身不作节拍来源)
+SIM_RUN_LABEL = "裁剪机构测试(臂占位)"
+SIM_TIMING_RUNS = 5             # "最近几次" = 每臂最近 5 次实跑
+# 视觉吸取里"运动/检测"类子步的 phase。pick_grab 是真空保持窗不算运动 ——
+# 测试里由 runner.vacuum 按配置的 hold 计时(勾了"吸盘阀同步动作"则真动阀)
+PICK_MOVE_PHASES = ("scan", "pick_hovermove", "pick_hover",
+                    "pick_descend", "pick_press")
+# 无实拍样本时的视觉吸取占位(phase, 秒)
+SIM_DEFAULT_PICK = (("scan", 1.0), ("pick_hover", 2.0), ("pick_press", 0.4))
+
+
+def _median(v) -> float:
+    s = sorted(float(x) for x in v)
+    n = len(s)
+    if not n:
+        return 0.0
+    m = n // 2
+    return s[m] if n % 2 else (s[m - 1] + s[m]) / 2.0
+
+
+def _num(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def action_key(name, wp_range=None, bin: str | None = None) -> str:
+    """示教动作耗时样本的键: 动作名|路点区间|仓。
+    区间要分开统计 —— 同一动作分段回放耗时差很多(右臂 B2_pick[0:1]
+    就位 ≈3s,整段夹取 ≈2s);双仓动作左右仓路线长短不同也各算各的。"""
+    if wp_range is None:
+        wr = ""
+    else:
+        a, b = wp_range
+        wr = f"{int(a)}:" + ("" if b is None else str(int(b)))
+    return f"{name}|{wr}|{bin or ''}"
+
+
+def is_arm_sim_run(events) -> bool:
+    """这册是不是裁剪机构测试(start.only="cutter"): 臂动作全是占位耗时,
+    任何节拍统计/客户 KPI 都不能把它当实跑。"""
+    for r in events:
+        if (isinstance(r, dict) and r.get("kind") == "start"
+                and r.get("only") == SIM_RUN_ONLY):
+            return True
+    return False
+
+
+def _run_head(path: Path, n: int = 8):
+    """日志册头部 → (方案名, start 事件或 None)。只读前 n 行,给分类用。"""
+    name, start = None, None
+    try:
+        with open(path, encoding="utf-8") as f:
+            for i, line in enumerate(f):
+                if i >= n:
+                    break
+                try:
+                    r = json.loads(line)
+                except Exception:                          # noqa: BLE001
+                    continue
+                if r.get("kind") == "pipeline" and name is None:
+                    name = r.get("name")
+                elif r.get("kind") == "start" and start is None:
+                    start = r
+                    break
+    except Exception:                                      # noqa: BLE001
+        pass
+    return name, start
+
+
+def _pick_runs(phases):
+    """cycle.phases → 每次视觉吸取的 (phase 序列, 各 phase 耗时),不含
+    pick_grab。以 "scan" 起头,其后连续的吸取运动类 phase 算一次;遇到
+    别的 phase(动作名/等待/…)即收口。"""
+    out, cur = [], None
+    for p, d in phases:
+        if p == "scan":
+            if cur:
+                out.append(cur)
+            cur = ([], [])            # [phase 名列表, 对应耗时列表]
+        if cur is None:
+            continue
+        if p in PICK_MOVE_PHASES:
+            cur[0].append(str(p))
+            cur[1].append(float(d) if _num(d) else 0.0)
+        else:
+            out.append(cur)        # pick_grab/动作名 = 本次吸取运动段结束
+            cur = None
+    if cur:
+        out.append(cur)
+    return out
+
+
+def _absorb(ev: list[dict], samp: dict, arms):
+    """一册实跑事件 → 累加进 arms 这几臂的样本桶(口径见 build_arm_timing)。
+    只收"这一册对它计数"的臂: 另一臂的名额已满时,不再顺带吃它的样本。"""
+    for r in ev:
+        s = samp.get(r.get("arm"))
+        if s is None or r.get("arm") not in arms:
+            continue
+        k = r.get("kind")
+        if k == "action":
+            if r.get("status") == "ok" and not r.get("sim") \
+                    and _num(r.get("duration_s")):
+                s["actions"].setdefault(
+                    action_key(r.get("action"), r.get("wp_range"),
+                               r.get("bin")), []).append(r["duration_s"])
+            if _num(r.get("speed_pct")):
+                s["speeds"].add(int(r["speed_pct"]))
+        elif k == "vacuum" and r.get("event") in ("grab", "release"):
+            if _num(r.get("duration_s")):
+                s["vacuum"].setdefault(r["event"], []).append(max(
+                    0.0, float(r["duration_s"]) - float(r.get("hold_s") or 0)))
+        elif k == "cycle":
+            for names, durs in _pick_runs(r.get("phases") or []):
+                # 以 phase 序列为键(转元组可哈希),值为各位的样本列表
+                cols = s["pick"].setdefault(tuple(names), [])
+                while len(cols) < len(durs):
+                    cols.append([])
+                for i, d in enumerate(durs):
+                    cols[i].append(d)
+        elif k == "move" and r.get("name") == "pbvs_obs" \
+                and r.get("ok", True) and _num(r.get("dur_s")):
+            s["obs"].append(float(r["dur_s"]))
+
+
+def build_arm_timing(runs: int | None = None,
+                     pipeline: str | None = None) -> dict:
+    """裁剪机构测试的臂动作占位节拍: 每臂取最近 runs 次实跑,算各步耗时
+    中位数(偶数个取中间两个的均值,抗单次卡顿/补走)。
+
+    样本全部来自现有 jsonl:
+      action 事件(status=ok)  示教动作整段耗时,键见 action_key
+      vacuum 事件             阀/夹爪指令往返耗时 = duration_s − hold_s
+      cycle 事件的 phases     每次视觉吸取的运动段(①检测→②上方→③下压),
+                              取出现最多的 phase 序列逐位中位
+      move name=pbvs_obs      启动PBVS 回观察位
+    不作来源的册: 单动作试跑(无 start)、裁剪机构测试册自身(臂是占位,
+    吃进来=自我引用)、造数仿真册(start.sim)、单步确认册(等人确认的
+    时间不是臂的时间)。
+    pipeline 给了就只认该方案的册;该方案一册实跑都没有(新建/克隆的
+    方案)才回退到其它方案的最近实跑,并标 fallback=True。每臂各自取
+    "最近 runs 次含该臂样本的册"(右臂单测册不占左臂的名额)。"""
+    n_want = max(1, int(runs or SIM_TIMING_RUNS))
+    arms = ("armleft", "armright")
+    samp = {a: {"actions": {}, "vacuum": {}, "pick": {}, "obs": [],
+                "speeds": set(), "runs": []} for a in arms}
+    prof = {"ok": False, "runs_n": n_want, "pipeline": None,
+            "fallback": False, "names": [], "from": None, "to": None,
+            "speeds": {}, "arms": {}}
+    if not LOG_ROOT.is_dir():
+        return prof
+    same, other = [], []
+    for p in sorted(LOG_ROOT.glob("run_*.jsonl"), reverse=True):
+        nm, st = _run_head(p)
+        if (not st or st.get("only") == SIM_RUN_ONLY or st.get("sim")
+                or st.get("step_mode")):
+            continue
+        (same if (pipeline and nm == pipeline) else other).append(p)
+    cand = same or other
+    prof["fallback"] = not same
+    need = {a: n_want for a in arms}
+    t_lo = t_hi = None
+    rank = {p.stem: i for i, p in enumerate(cand)}   # 新→旧的册序(输出用)
+    for p in cand:
+        if not (need["armleft"] or need["armright"]):
+            break
+        try:
+            ev = _load_events(p.stem)
+        except Exception:                                  # noqa: BLE001
+            continue
+        counted = []
+        for a in arms:
+            if need[a] and any(r.get("arm") == a and r.get("kind") in (
+                    "action", "cycle") for r in ev):
+                need[a] -= 1
+                samp[a]["runs"].append(p.stem)
+                counted.append(a)
+        if not counted:
+            continue
+        _absorb(ev, samp, counted)
+        ts = [r["ts"] for r in ev if _num(r.get("ts"))]
+        if ts:
+            t_lo = min(ts) if t_lo is None else min(t_lo, min(ts))
+            t_hi = max(ts) if t_hi is None else max(t_hi, max(ts))
+    for a in arms:
+        s = samp[a]
+        pick = None
+        if s["pick"]:
+            names, cols = max(s["pick"].items(), key=lambda kv: len(kv[1][0]))
+            pick = {"phases": list(names),
+                    "med": [round(_median(c), 3) for c in cols],
+                    "n": len(cols[0])}
+        prof["arms"][a] = {
+            "actions": {k: {"med": round(_median(v), 3), "n": len(v)}
+                        for k, v in s["actions"].items()},
+            "vacuum": {k: {"med": round(_median(v), 3), "n": len(v)}
+                       for k, v in s["vacuum"].items()},
+            "pick": pick,
+            "obs": ({"med": round(_median(s["obs"]), 3), "n": len(s["obs"])}
+                    if s["obs"] else None),
+        }
+        prof["speeds"][a] = sorted(s["speeds"])
+    used = {n for a in arms for n in samp[a]["runs"]}
+    prof["names"] = sorted(used, key=rank.get)       # 用到的册,新→旧
+    prof["ok"] = bool(prof["names"])
+    if prof["ok"]:
+        f = lambda t: datetime.fromtimestamp(t).strftime("%Y-%m-%d %H:%M:%S")  # noqa: E731
+        prof["from"], prof["to"] = f(t_lo), f(t_hi)
+    return prof
+
+
+def timing_brief(prof: dict | None) -> str:
+    """节拍来源一句话(启动日志 / 网页提示用)。"""
+    if not prof or not prof.get("ok"):
+        return "无实拍节拍(臂步按默认时长占位)"
+    f = lambda s: (s or "")[5:16]                          # noqa: E731
+    spd = " / ".join(
+        f"{'左' if a == 'armleft' else '右'}臂"
+        f"{'→'.join(str(v) for v in prof.get('speeds', {}).get(a) or []) or '?'}%"
+        for a in ("armleft", "armright")
+        if prof.get("speeds", {}).get(a))
+    return (f"最近 {prof.get('runs_n')} 次实跑 {f(prof.get('from'))}~"
+            f"{f(prof.get('to'))}" + (f",速度 {spd}" if spd else "")
+            + ("(本方案尚无实跑,取自其它方案)" if prof.get("fallback")
+               else ""))
 
 
 def _t_shift(iso_s: str | None, dt_s: float) -> str:
@@ -804,33 +1039,44 @@ def aggregate_report(start: str = "", end: str = "",
     runs.sort(key=lambda x: x[0])
     rounds, arm_cyc = [], {"armleft": [], "armright": []}
     g_runs: list[dict] = []        # 按册分组: 一次启动 = 甘特一行
-    sess = 0                       # 次 = 一次点启动(一册日志);内含多轮
+    sess = sess_real = 0           # 次 = 一次点启动(一册日志);内含多轮
     for i, (_, name, ev) in enumerate(runs):
         rs, pending, extra = _rounds_of_run(ev)
         tag = re.sub(r"^run_\d{8}_\d{6}_?", "", name) or "run"
+        # 裁剪机构测试册(臂动作=实拍耗时占位,只有机构是真的): 甘特/表格
+        # 照常展示并标名,但**不计入 KPI** —— 冷启动/稳态/净工作均值只能
+        # 来自实跑,否则测几次机构就把客户视图的节拍均值带偏
+        sim = is_arm_sim_run(ev)
+        if sim:
+            tag = SIM_RUN_LABEL
         added = []
         for r in rs:
             r["run"] = f'{r["start"][:16]} {tag}'.strip()
+            r["sim"] = sim
             if t0 <= r["t_start"] <= t1:
                 added.append(r)
-                for a, key in (("armleft", "left"), ("armright", "right")):
-                    e = r.get(key) or {}
-                    if isinstance(e.get("cycle_s"), (int, float)):
-                        arm_cyc.setdefault(a, []).append(e["cycle_s"])
+                if not sim:
+                    for a, key in (("armleft", "left"), ("armright", "right")):
+                        e = r.get(key) or {}
+                        if isinstance(e.get("cycle_s"), (int, float)):
+                            arm_cyc.setdefault(a, []).append(e["cycle_s"])
         if pending and active and i == len(runs) - 1:
             if t0 <= (pending.get("t_start")
                       or (_iso_dt(pending["start"]).timestamp()
                           if _iso_dt(pending["start"]) else t0)) <= t1:
                 pending["run"] = f'{(pending["start"] or "")[:16]} {tag}'.strip()
+                pending["sim"] = sim
                 added.append(pending)
         if added:
             sess += 1
+            if not sim:
+                sess_real += 1
             for r in added:
                 r["session"] = sess
                 r.pop("steps", None)     # 明细块并入册级 blocks,轮记录瘦身
                 r.pop("blocks", None)
             g_runs.append({
-                "session": sess, "name": name, "tag": tag,
+                "session": sess, "name": name, "tag": tag, "sim": sim,
                 "run": added[0]["run"], "start": added[0]["start"],
                 "end": added[-1]["end"], "t_start": added[0]["t_start"],
                 "t_end": added[-1]["t_end"], "rounds": added,
@@ -839,28 +1085,31 @@ def aggregate_report(start: str = "", end: str = "",
             })
             rounds.extend(added)
     done = [r for r in rounds if not r["ongoing"]]
-    total = round(sum(r["duration_s"] for r in done), 1) if done else None
+    real = [r for r in done if not r.get("sim")]      # 实跑轮(KPI 口径)
+    total = round(sum(r["duration_s"] for r in real), 1) if real else None
     _mean = lambda v: round(sum(v) / len(v), 1) if v else None      # noqa: E731
-    colds = [r["duration_s"] for r in done if r.get("cold")]
-    steady = [r["duration_s"] for r in done
+    colds = [r["duration_s"] for r in real if r.get("cold")]
+    steady = [r["duration_s"] for r in real
               if not r.get("cold") and not r.get("single_arm")]
-    rworks = [r["right"]["work_s"] for r in done
+    rworks = [r["right"]["work_s"] for r in real
               if r.get("right")
               and isinstance(r["right"].get("work_s"), (int, float))]
-    lcycs = [r["left"]["cycle_s"] for r in done
+    lcycs = [r["left"]["cycle_s"] for r in real
              if r.get("left")
              and isinstance(r["left"].get("cycle_s"), (int, float))]
     summary = {
         "range": {"start": dt0.strftime("%Y-%m-%d %H:%M:%S"),
                   "end": dt1.strftime("%Y-%m-%d %H:%M:%S")},
-        "sessions_total": sess,
-        "rounds_total": len(done),
+        # 以下计数/KPI 均为实跑口径;裁剪机构测试轮单列 sim_rounds
+        "sessions_total": sess_real,
+        "rounds_total": len(real),
+        "sim_rounds": len(done) - len(real),
         "ongoing_rounds": len(rounds) - len(done),
-        "first_start": done[0]["start"] if done else None,
-        "last_end": done[-1]["end"] if done else None,
+        "first_start": real[0]["start"] if real else None,
+        "last_end": real[-1]["end"] if real else None,
         "total_s": total,
-        "avg_s": round(total / len(done), 1)
-        if (total is not None and done) else None,
+        "avg_s": round(total / len(real), 1)
+        if (total is not None and real) else None,
         # 轮次口径指标(2026-11-12): 冷启动=启动→首轮完成;稳态=其后轮周期;
         # 右臂净工作=FILLED 到手→夹完放完回归;左臂一轮=吸放两摞全程。
         "cold_s": colds[-1] if colds else None,
@@ -892,6 +1141,8 @@ def export_report_csv(start: str = "", end: str = "",
         c = r.get("cutter") or {}
         if r.get("ongoing"):
             kind = "进行中"
+        elif r.get("sim"):
+            kind = "裁剪机构测试(臂占位)"
         elif r.get("single_arm"):
             kind = f'单臂{_ARM_LABEL.get(r["single_arm"], "")}'
         elif r.get("cold"):
@@ -909,9 +1160,11 @@ def export_report_csv(start: str = "", end: str = "",
                     c.get("lift_mid", c.get("lift_home", "")),
                     r.get("speed_txt", "")])
     s = rep["summary"]
-    if s["rounds_total"]:
+    if s["rounds_total"] or s.get("sim_rounds"):
         w.writerow(["总计",
                     f'{s["rounds_total"]}轮'
+                    + (f'(另含裁剪机构测试{s["sim_rounds"]}轮·臂占位,不计入)'
+                       if s.get("sim_rounds") else "")
                     + ("(另含进行中)" if s["ongoing_rounds"] else ""),
                     f'冷启动{s["cold_s"] if s["cold_s"] is not None else "-"}s'
                     f' · 稳态均{s["steady_avg_s"] if s["steady_avg_s"] is not None else "-"}s'

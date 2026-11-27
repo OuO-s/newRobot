@@ -409,6 +409,10 @@ class CutterFlow:
       begin_push_cycle(lift_dir) + wait(tok)
                           异步版: 受理即返回,期间臂可去吸下一摞
       valve(on, port)    吸盘电磁阀通/断(独立继电器串口,不受 busy 门禁)
+      速度:  cfg.push_speed_rpm → 推杆; cfg.lift_speed_rpm(0=沿用 Jetson 的值,
+             服务启动写默认 300)→ 升降,随每条 lift 指令和 cycle 的 lift_speed 下发
+             (2026-11-26;旧版 Jetson 不认 cycle.lift_speed,靠每轮轮首 lift_middle
+             先把升降速度寄存器写好,联动腿沿用寄存器值)
     时序对应(2026-11-11 流水线3 编排):
       [启动回零: 升到最高] →
       第1摞放下 → (等右臂取走上轮) → 升降↓middle_revs→中间点 →
@@ -502,7 +506,7 @@ class CutterFlow:
             self._sim_sleep("升降→最低", 2.0)
             return {"ok": True, "sim": True}
         return self._check(
-            self.ws.run(self.url, "lift", self._t_lift, {"dir": "down"},
+            self.ws.run(self.url, "lift", self._t_lift, self._lift_args("down"),
                         abort_cb=abort_cb), "升降→最低")
 
     def lift_highest(self, abort_cb=None) -> dict:
@@ -512,7 +516,7 @@ class CutterFlow:
             self._sim_sleep("升降→最高", 2.5)
             return {"ok": True, "sim": True}
         return self._check(
-            self.ws.run(self.url, "lift", self._t_lift, {"dir": "up"},
+            self.ws.run(self.url, "lift", self._t_lift, self._lift_args("up"),
                         abort_cb=abort_cb), "升降→最高")
 
     def lift_home_top(self, abort_cb=None) -> dict:
@@ -523,7 +527,7 @@ class CutterFlow:
             return {"ok": True, "sim": True}
         return self._check(
             self.ws.run(self.url, "lift", self._t_lift,
-                        {"dir": "up", "skip_if_at": "top"},
+                        self._lift_args("up", {"skip_if_at": "top"}),
                         abort_cb=abort_cb), "升降→最高")
 
     def lift_revs(self, direction: str, revs: float, abort_cb=None) -> dict:
@@ -533,7 +537,7 @@ class CutterFlow:
             return {"ok": True, "sim": True}
         return self._check(
             self.ws.run(self.url, "lift", self._t_lift,
-                        {"dir": direction, "revs": abs(float(revs))},
+                        self._lift_args(direction, {"revs": abs(float(revs))}),
                         abort_cb=abort_cb), f"升降{direction}{revs:g}圈")
 
     def lift_middle(self, abort_cb=None) -> dict:
@@ -548,8 +552,9 @@ class CutterFlow:
             self._sim_sleep(f"升降↓{revs:g}圈→中间点", 1.5)
             return {"ok": True, "sim": True}
         done = self.ws.run(self.url, "lift", self._t_lift,
-                           {"dir": "down", "revs": revs,
-                            "skip_if_at": "middle"}, abort_cb=abort_cb)
+                           self._lift_args("down", {"revs": revs,
+                                                    "skip_if_at": "middle"}),
+                           abort_cb=abort_cb)
         out = self._check(done, f"升降↓{revs:g}圈→中间点")
         for leg in done.get("legs", []):        # 圈数走完应是"自然停"
             if leg.get("result") == "limit_neg":
@@ -560,13 +565,32 @@ class CutterFlow:
 
     def _push_speed(self):
         """推杆速度 r/min(cfg.push_speed_rpm; 0/缺省=不带,服务端默认1200)。
-        只作用于推杆(cycle 的 speed 也只写站1),升降腿恒走服务端默认300
-        (Jetson 实测 >300 堵转,勿动)。"""
+        只作用于推杆(cycle 的 speed 也只写站1);升降速度另见 _lift_speed。"""
         try:
             v = float(self.cfg.get("push_speed_rpm") or 0)
         except (TypeError, ValueError):
             return None
         return v if v >= 10 else None
+
+    @property
+    def _lift_speed(self):
+        """升降速度 r/min(cfg.lift_speed_rpm; 0/缺省=不带 → 沿用 Jetson 服务端
+        里的值,服务启动时写默认 300)。只写升降驱动器(站2)。
+        ⚠ 实测 >300 会堵转 —— 配置校验处已限 10~600,网页超 300 有提醒。
+        (2026-11-26 网页可调;此前升降恒 300 不可调)"""
+        try:
+            v = float(self.cfg.get("lift_speed_rpm") or 0)
+        except (TypeError, ValueError):
+            return None
+        return v if 10.0 <= v <= 600.0 else None      # 超 600(配置被手改)不下发
+
+    def _lift_args(self, direction: str, extra: dict | None = None) -> dict:
+        """lift 指令参数: 方向 [+ 圈数/免动判断] + (配了才带)升降速度。"""
+        a = {"dir": direction, **(extra or {})}
+        v = self._lift_speed
+        if v is not None:
+            a["speed"] = v
+        return a
 
     def push_cycle(self, lift_dir: str | None = None,
                    abort_cb=None) -> dict:
@@ -576,6 +600,10 @@ class CutterFlow:
         spd = self._push_speed()
         if spd is not None:
             args["speed"] = spd
+        if lift_dir is not None:              # 带升降腿才带升降速度(2026-11-26)
+            lv = self._lift_speed
+            if lv is not None:
+                args["lift_speed"] = lv
         name = "推杆往返" if lift_dir is None else f"推杆往返·联动升降{lift_dir}"
         if self.sim:
             self._sim_sleep(f"{name}@{spd:g}rpm" if spd else name, 3.0)
@@ -592,6 +620,10 @@ class CutterFlow:
         spd = self._push_speed()
         if spd is not None:
             args["speed"] = spd
+        if lift_dir is not None:              # 带升降腿才带升降速度(2026-11-26)
+            lv = self._lift_speed
+            if lv is not None:
+                args["lift_speed"] = lv
         if self.sim:
             self.log(f"裁剪[SIM] 推杆往返(异步) 受理"
                      + (f" @{spd:g}rpm" if spd else ""))

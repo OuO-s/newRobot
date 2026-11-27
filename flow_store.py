@@ -203,14 +203,21 @@ DEFAULTS: dict = {
         # 现场可用网页裁剪面板步进标定后填入。
         "middle_revs": 11.0,
         # 推杆速度 r/min: 随 push/cycle 指令下发(只写推杆驱动器,站1);
-        # 0=不带,用 Jetson 服务端默认 1200。升降腿恒走服务端默认 300
-        # (实测 >300 堵转,勿在此调升降)。服务端范围 10~3000。
+        # 0=不带,用 Jetson 服务端默认 1200。服务端范围 10~3000。
         "push_speed_rpm": 1000.0,
+        # 升降速度 r/min(2026-11-26 网页可调): 随 lift 指令和 cycle 的 lift_speed
+        # 下发(只写升降驱动器,站2); 0=不带,沿用 Jetson 服务端里的值(服务启动
+        # 时写默认 300)。⚠ 实测 >300 会堵转: 调高前先用手动按钮单步试。
+        # 允许 0 或 10~LIFT_SPEED_MAX。
+        "lift_speed_rpm": 0.0,
         "push_timeout_s": 90.0,   # 推杆往返(含联动)完成超时
         "lift_timeout_s": 60.0,   # 升降单程完成超时
     },
     "stats": {"cycles": 0},       # 流水线累计循环数
 }
+
+LIFT_SPEED_MAX = 600.0        # 升降速度上限(防手滑; Jetson 端 cycle.lift_speed 同限)
+LIFT_SPEED_STALL = 300.0      # 实测超过这个值升降会堵转 —— 只提醒不拦
 
 
 def _deep_merge(base: dict, patch: dict) -> dict:
@@ -514,6 +521,12 @@ def update_config(patch: dict) -> dict:
                 raise ValueError("cutter.push_speed_rpm 需为 0(=默认1200)"
                                  "或 10~3000 r/min")
             cur["push_speed_rpm"] = v
+        if "lift_speed_rpm" in c:
+            v = float(c["lift_speed_rpm"] or 0)
+            if not (v == 0 or 10.0 <= v <= LIFT_SPEED_MAX):
+                raise ValueError("cutter.lift_speed_rpm 需为 0(=沿用 Jetson 默认 300)"
+                                 f"或 10~{LIFT_SPEED_MAX:g} r/min")
+            cur["lift_speed_rpm"] = v
         for k in ("push_timeout_s", "lift_timeout_s"):
             if k in c:
                 cur[k] = float(min(max(float(c[k]), 5.0), 300.0))
@@ -879,9 +892,13 @@ def readiness(cfg: dict | None = None, only: str | None = None) -> dict:
     rb = ra.get("bins") or {}
     if want_r and rb.get("enabled"):
         K = int(rb.get("rounds_per", 2) or 2)
-        only = str(rb.get("only", "auto") or "auto")
-        if only in ("L", "R"):
-            nm = "左仓" if only == "L" else "右仓"
+        # 仓选择另起变量名: 2026-11-25 前这里叫 only,会把同名形参(单臂
+        # 测试的 only)覆盖成 "auto"/"L"/"R" —— 于是函数末尾两条 only is None
+        # 才出的提示("双臂并行模式…" / "裁剪方案编排…")自双仓启用(11-17)
+        # 起在流水线3 里一直静默丢失
+        bin_only = str(rb.get("only", "auto") or "auto")
+        if bin_only in ("L", "R"):
+            nm = "左仓" if bin_only == "L" else "右仓"
             warnings.append(f"双仓投放已锁定: 全部轮次只跑{nm}"
                             "(忽略每仓轮数交替;右臂测试同规则)")
         else:
@@ -892,11 +909,11 @@ def readiness(cfg: dict | None = None, only: str | None = None) -> dict:
             act = ra["actions"][name]
             if not act["waypoints"]:
                 continue          # 动作整个为空已有上面的提示
-            if only == "L":
+            if bin_only == "L":
                 continue          # 锁定左仓: 不走右仓,尾段空不算风险
             if not ((act.get("bins") or {}).get("tail") or []):
                 hint = ("锁定右仓但该动作右仓点未示教 —— 将走左仓同一路线"
-                        if only == "R" else
+                        if bin_only == "R" else
                         "右仓轮将走左仓同一路线(两仓共用点位)")
                 warnings.append(f"右臂 {name} 右仓路点未示教:{hint}"
                                 " —— 在示教区『➡右仓』列补录")
@@ -930,24 +947,61 @@ def readiness(cfg: dict | None = None, only: str | None = None) -> dict:
     # —— 裁剪机构方案(流水线3): Jetson ws 可达性/参数 ——
     cc = cfg.get("cutter") or {}
     if cc.get("enabled"):
-        if not (0.1 <= float(cc.get("middle_revs", 0) or 0) <= 50.0):
-            warnings.append("裁剪机构: 升降中间点圈数(middle_revs)未标定"
-                            " —— 用网页裁剪面板步进找中间点后填入")
-        if cc.get("sim"):
-            warnings.append("裁剪机构 SIM 模式: 不连真机,推/升降只记日志"
-                            " —— 仅调试用,正式跑前关掉")
-        else:
-            import cutter_client as _cc
-            try:
-                _cc.probe(str(cc.get("ws_url", "")), timeout=2.5)
-            except Exception as e:                           # noqa: BLE001
-                missing.append(f"裁剪机构 {e} —— 检查 Jetson"
-                               f"({cc.get('ws_url')}) 上 ws_control.py"
-                               " 是否在跑")
+        m, w = _cutter_readiness(cc)
+        missing += m
+        warnings += w
         if only is None:
             warnings.append("裁剪方案编排: 左臂每轮 视觉吸两摞→放裁剪放料区"
                             "→两推(联动升降 中间点→最低→最高),右臂在最高点"
                             "一次夹两摞入料仓;中心互斥已停用(左右半区)")
+    return {"ok": not missing, "missing": missing, "warnings": warnings}
+
+
+def _cutter_readiness(cc: dict) -> tuple[list[str], list[str]]:
+    """裁剪机构自身的启动前置(参数 / SIM / Jetson ws 可达)。正式流水线
+    (readiness)与「裁剪机构测试」(readiness_cutter_test)共用同一套判据。
+    返回 (missing 阻断项, warnings 提示项)。"""
+    missing: list[str] = []
+    warnings: list[str] = []
+    if not (0.1 <= float(cc.get("middle_revs", 0) or 0) <= 50.0):
+        warnings.append("裁剪机构: 升降中间点圈数(middle_revs)未标定"
+                        " —— 用网页裁剪面板步进找中间点后填入")
+    lv = float(cc.get("lift_speed_rpm") or 0)
+    if lv > LIFT_SPEED_STALL:
+        warnings.append(f"裁剪机构: 升降速度 {lv:g} r/min 高于实测堵转值 "
+                        f"{LIFT_SPEED_STALL:g} —— 联动升/降可能中途堵转停线,"
+                        "先用网页手动按钮单步验证")
+    if cc.get("sim"):
+        warnings.append("裁剪机构 SIM 模式: 不连真机,推/升降只记日志"
+                        " —— 仅调试用,正式跑前关掉")
+    else:
+        import cutter_client as _cc
+        try:
+            _cc.probe(str(cc.get("ws_url", "")), timeout=2.5)
+        except Exception as e:                               # noqa: BLE001
+            missing.append(f"裁剪机构 {e} —— 检查 Jetson"
+                           f"({cc.get('ws_url')}) 上 ws_control.py"
+                           " 是否在跑")
+    return missing, warnings
+
+
+def readiness_cutter_test(cfg: dict | None = None) -> dict:
+    """「✂ 裁剪机构测试」的启动前置(2026-11-25,flow.start(only="cutter"))。
+
+    该测试里机械臂全程不动作(左右臂各步按最近实拍耗时占位),升降台/
+    推杆按流水线真实时序真动 —— 所以扫描位/路点/手眼/相机/对准参考一概
+    不查(臂停用也能测),只查裁剪机构本身。"""
+    cfg = cfg or load_config()
+    cc = cfg.get("cutter") or {}
+    if not cc.get("enabled"):
+        return {"ok": False,
+                "missing": ["当前方案未启用裁剪机构 —— 裁剪机构测试只适用于"
+                            "裁剪方案(如流水线3):先勾选「启用裁剪编排」保存,"
+                            "或把流水线方案切到裁剪方案"],
+                "warnings": []}
+    missing, warnings = _cutter_readiness(cc)
+    warnings.append("裁剪机构测试: 升降台/推杆会按流水线真实时序运动,机械臂"
+                    "全程不动作 —— 启动前确认两臂已停在不干涉机构行程的位置")
     return {"ok": not missing, "missing": missing, "warnings": warnings}
 
 

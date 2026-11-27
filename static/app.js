@@ -2798,18 +2798,39 @@ function flCutterRender(cfg) {
   document.getElementById('flCutUrl').value = c.ws_url || '';
   document.getElementById('flCutMid').value = c.middle_revs ?? 11;
   document.getElementById('flCutSpd').value = c.push_speed_rpm ?? 0;
+  document.getElementById('flCutLspd').value = c.lift_speed_rpm ?? 0;
+  flCutLspdHint();
   Object.assign(FL_PHASE_LABEL, FL_PHASE_LABEL_NORMAL);
   if (c.enabled) Object.assign(FL_PHASE_LABEL, FL_PHASE_LABEL_CUTTER);
+  // 裁剪机构测试只对裁剪方案有意义(后端同样会拦);按**已保存**的配置点亮
+  const cutBtn = document.getElementById('flStartCut');
+  if (!cutBtn.dataset.onTip) cutBtn.dataset.onTip = cutBtn.title;   // 存原始提示
+  cutBtn.disabled = !c.enabled;
+  cutBtn.title = c.enabled ? cutBtn.dataset.onTip :
+    '当前方案未启用裁剪机构: 先在上方「✂️ 裁剪机构」卡勾选「启用裁剪编排」并保存,或把流水线方案切到裁剪方案(如流水线3)';
 }
+// 升速输入框旁的即时提醒(2026-11-26): 实测升降 >300 r/min 会堵转 —— 只提醒不拦
+function flCutLspdHint() {
+  const el = document.getElementById('flCutLspd');
+  const w = document.getElementById('flCutLspdWarn');
+  if (!el || !w) return;
+  w.textContent = (+el.value || 0) > 300 ? ' ⚠ 实测超过300会堵转,先单步试' : '';
+}
+const flCutLspdEl = document.getElementById('flCutLspd');
+if (flCutLspdEl) flCutLspdEl.addEventListener('input', flCutLspdHint);
 document.getElementById('flCutSave').addEventListener('click', async () => {
   try {
+    // 升速高于实测堵转值: 保存前确认一次(防手滑; 想试高速点确定即可,后端不拦)
+    const lv = +document.getElementById('flCutLspd').value || 0;
+    if (lv > 300 && !confirm(`升降速度 ${lv} r/min 高于实测堵转值 300,联动升/降可能中途堵转停线。\n确定保存吗?(建议先用下面的手动按钮单步试)`)) return;
     await API.flConfigSet({ cutter: {
       enabled: document.getElementById('flCutEn').checked,
       sim: document.getElementById('flCutSim').checked,
       ws_url: document.getElementById('flCutUrl').value.trim(),
       middle_revs: +document.getElementById('flCutMid').value,
-      push_speed_rpm: +document.getElementById('flCutSpd').value } });
-    toast('裁剪机构配置已存(对下次启动生效)', 'success');
+      push_speed_rpm: +document.getElementById('flCutSpd').value,
+      lift_speed_rpm: +document.getElementById('flCutLspd').value } });
+    toast('裁剪机构配置已存(速度项对手动按钮和下次启动都生效)', 'success');
     flRefresh();
   } catch (e) { toast(e.message, 'error'); }
 });
@@ -3010,6 +3031,27 @@ for (const [id, arms, label] of [
     } catch (e) { toast(e.message, 'error'); }
   });
 }
+// ✂ 裁剪机构测试(2026-11-25): 机械臂全程不动作(停用也能测),升降台/推杆按
+// 流水线真实时序运动;左右臂每一步按最近几次实拍的同一步耗时占位睡过去
+// (后端 flow.SimArmLoop: 编排代码与正式运行是同一段,只把碰臂的原语换成占位)。
+document.getElementById('flStartCut').addEventListener('click', async () => {
+  const rd = parseInt(document.getElementById('flRounds').value, 10);
+  const n = (Number.isFinite(rd) && rd > 0) ? rd : null;
+  const valve = document.getElementById('flCutValve').checked;
+  if (!confirm('裁剪机构测试\n\n升降台/推杆会按流水线真实时序运动(回零升到最高 → 降到中间点 → 推①联动降 → 推②联动升 …),机械臂全程不动作。\n'
+             + '请确认两臂已停在不干涉机构行程的位置(测试中臂不会让开)。'
+             + (valve ? '\n吸盘电磁阀会同步通/断(吸嘴上若挂着料会被放下)。' : '')
+             + `\n轮次: ${n ? `跑满 ${n} 轮自动停` : '连续,按「停止」结束'}。继续?`)) return;
+  try {
+    const r = await API.flStart({
+      step_mode: document.getElementById('flStepMode').checked,
+      arms: 'cutter', rounds: n, valve_real: valve });
+    // 节拍来源(取自哪几次实跑、速度多少)全文在下方流水线日志第一屏,提示只报短句
+    toast(`裁剪机构测试已启动(${n ? `${n} 轮后自动停` : '连续'}) · 机械臂不动作`
+          + (r.valve_real ? ' · 吸盘阀同步动作' : ''), 'success');
+    flPoll(true);
+  } catch (e) { toast(e.message, 'error'); }
+});
 document.getElementById('flStop').addEventListener('click', async () => {
   try { toast((await API.flStop()).note || '已请求停止', 'success'); }
   catch (e) { toast(e.message, 'error'); }
@@ -3051,7 +3093,8 @@ async function flPoll(force) {
       ['armright', 'flPhaseR', 'flStatR', 'flLogR']]) {
       const a = (s.arms || {})[arm] || {};
       const waiting = s.waiting_step && s.waiting_step[arm];
-      const label = FL_PHASE_LABEL[a.phase] || a.phase || '空闲';
+      const label = (FL_PHASE_LABEL[a.phase] || a.phase || '空闲')
+        + (s.arm_sim ? '(臂占位)' : '');   // 裁剪机构测试在跑: 臂没动,只是占位
       flBadge(document.getElementById(ph), false,
               waiting ? `⏸${label}` : label);
       document.getElementById(st).textContent =

@@ -62,7 +62,8 @@ function ganttRun(u) {
   // ---- 轮标签条(每轮居中一颗: R1·冷启动 47.7s) ----
   const rlbl = (u.rounds || []).map(r => {
     const a = px(r.t_start ?? t0), b = px(r.t_end ?? t1);
-    const kind = r.ongoing ? '进行中' : r.single_arm
+    // sim=裁剪机构测试轮(机械臂没动,臂步按实拍耗时占位;只有机构是真的)
+    const kind = r.ongoing ? '进行中' : r.sim ? '裁剪测试' : r.single_arm
       ? `单臂${r.single_arm === 'armleft' ? 'A' : 'B'}` : r.cold ? '冷启动' : '稳态';
     return `<span style="left:${(a + b) / 2}%"><b>R${r.round}</b>·${kind}` +
       (r.ongoing ? '' : ` ${fmtDur(r.duration_s)}`) + '</span>';
@@ -162,13 +163,15 @@ function render(rep) {
     ['右臂 · 净夹放回归', s.right_work_avg_s != null ? fmtDur(s.right_work_avg_s) : '-',
      'FILLED→夹完放完回归 · 均值'],
     ['左臂 · 一轮(吸2次)', s.left_cycle_avg_s != null ? fmtDur(s.left_cycle_avg_s) : '-',
-     `共 ${s.rounds_total ?? 0} 轮 / ${s.sessions_total ?? 0} 次启动`],
+     `共 ${s.rounds_total ?? 0} 轮 / ${s.sessions_total ?? 0} 次启动` +
+     (s.sim_rounds ? ` · 另含裁剪机构测试 ${s.sim_rounds} 轮(臂占位,不计入)` : '')],
   ].map(([t, v, d]) => `<div class="tile"><b>${v}</b><span>${t}</span><br><span>${d}</span></div>`)
     .join('');
 
   const trs = (rep.rounds || []).map(r => {
     const l = r.left || {}, rt = r.right || {}, c = r.cutter || {};
-    const kind = r.ongoing ? '进行中' : r.single_arm
+    // sim=裁剪机构测试轮(机械臂没动,臂步按实拍耗时占位;只有机构是真的)
+    const kind = r.ongoing ? '进行中' : r.sim ? '裁剪测试' : r.single_arm
       ? `单臂${r.single_arm === 'armleft' ? 'A' : 'B'}` : r.cold ? '冷启动' : '稳态';
     return `<tr><td>第${r.session ?? 1}次</td><td>第${r.round}轮</td><td>${kind}</td>` +
       `<td>${r.start ? r.start.slice(-8) : '-'}</td><td>${r.end ? r.end.slice(-8) : '…'}</td>` +
