@@ -2175,8 +2175,13 @@ class ArmLoop:
             finally:
                 if not b3_holds:   # 持锁进入 B3;异常时锁随本次运行一起销毁
                     self.runner.handoff.exit_center(self.arm)
+            # 先闭爪再置 EMPTY(2026-11-27 对调,原顺序=EMPTY 先于夹爪):
+            # B2_pick 本身没配真空事件,本流程真正的闭爪=夹爪整形(B2_pick)
+            # ——而左臂轮首线程一见 EMPTY 就降升降,夹爪还没闭合平台先掉,
+            # 会把两摞拖离/坠落。等整形做完(set_gripper+wait_s 闭合窗,
+            # 面板可调)再交令牌;整形未配置时行为与原来相同。
+            self.post_grip("B2_pick")
             self.runner.handoff.set_empty(self.arm)
-            self.post_grip("B2_pick")              # 可选:B2→B3 夹爪整形
             self.play_action("B3_transfer")
             self.post_grip("B3_transfer")
             if self.runner.cutter_on():

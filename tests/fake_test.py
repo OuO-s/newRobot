@@ -6,7 +6,7 @@
 用法(系统 3.10, 隔离模式):
   新版:  /usr/bin/python3 -I tests/fake_test.py tests/jetson/ws_control.py new
   旧版基线(对照用, 可选):
-         scp root@10.245.169.248:/ssd/control/ws_control.py.bak-1125 /tmp/ws_old.py
+         scp root@172.28.31.127:/ssd/control/ws_control.py.bak-1125 /tmp/ws_old.py
          /usr/bin/python3 -I tests/fake_test.py /tmp/ws_old.py old
 同一套场景跑两版, 按 MODE 断言: old 模式只记录旧行为(应全 PASS, 19 项);
 new 模式断言新行为(24 项)。改 Jetson 端 ws_control.py 的动作逻辑前先跑它。

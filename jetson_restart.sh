@@ -1,11 +1,11 @@
 #!/bin/bash
-# 快速重启 Jetson(10.245.169.248)上的裁剪机构控制服务 ws-control
+# 快速重启 Jetson(172.28.31.127)上的裁剪机构控制服务 ws-control
 # 什么时候用: 网页裁剪指令报 "指令失败!!" 且 raw 腿 result=error、没有 why、ms≈1200
 #             (= 485 总线零应答, 重启即愈; 2026-11-26 16:04 实例)
 # 注意: 机构正在动作时先等它跑完; 服务启动只写驱动参数、不动机构。
 #       重启会清掉内存态 top_ref(免动判断), 下次流水线启动回零撞顶自动重建。
 # 密码不入库: 存在 ~/.jetson_pw (单行, 仅本机可读)
-JETSON=root@10.245.169.248
+JETSON=root@172.28.31.127
 PW=$(cat ~/.jetson_pw 2>/dev/null)
 if [[ -z "$PW" ]]; then
   echo "✗ 缺少 ~/.jetson_pw (Jetson root 密码, 单行文件, chmod 600)"; exit 1

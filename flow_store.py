@@ -197,7 +197,7 @@ DEFAULTS: dict = {
     "cutter": {
         "enabled": False,
         "sim": False,             # true=不连真机纯模拟(写代码/演示用)
-        "ws_url": "ws://10.245.169.248:8765",
+        "ws_url": "ws://172.28.31.127:8765",
         # 升降中间点圈数: 从最高点(上限位)下降到中间点的圈数,
         # 与手动台 double_control_linux.py 按键4 的 N 同义(默认 11),
         # 现场可用网页裁剪面板步进标定后填入。

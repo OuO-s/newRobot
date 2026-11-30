@@ -2,7 +2,7 @@
 """
 cutter_client.py — 裁剪机构(推杆+升降台)websocket 客户端
 ================================================================
-对接 Jetson 10.245.169.248 /ssd/control/ws_control.py
+对接 Jetson 172.28.31.127 /ssd/control/ws_control.py
 (ws://<jetson>:8765, JSON over WebSocket, 无鉴权仅限内网)。
 
 协议摘要(完整见 Jetson 端源码头注释):
@@ -426,7 +426,7 @@ class CutterFlow:
         self.cfg = cfg or {}
         self.log = log or (lambda s: None)
         self.sim = bool(self.cfg.get("sim"))
-        self.url = self.cfg.get("ws_url") or "ws://10.245.169.248:8765"
+        self.url = self.cfg.get("ws_url") or "ws://172.28.31.127:8765"
         self._sim_t0 = None
         if not self.sim:
             self.ws = CutterWS()

@@ -107,6 +107,7 @@ const API = {
   chMapSave:     () => post('/api/chassis/map_save', {}),
   chMapReload:   () => post('/api/chassis/map_reload', {}),
   chPois:        () => fetch('/api/chassis/pois').then(r => r.json()),
+  chArtifacts:   () => fetch('/api/chassis/artifacts').then(r => r.json()),
   chMaxSpeedGet: () => fetch('/api/chassis/max_speed').then(r => r.json()),
   chMaxSpeedSet: (max_moving_speed) => post('/api/chassis/max_speed', { max_moving_speed }),
   chPoisAdd:     (name, x, y, yaw) => post('/api/chassis/pois/add', { name, x, y, yaw }),
@@ -1765,10 +1766,63 @@ function chWorldToPx(wx, wy) {
           (chMapInfo.ysize - (wy - chMapInfo.y0) / chMapInfo.resolution) * s];
 }
 
+// 底盘工件层:禁行带(红) / 虚拟轨道(青) / 点位标注 — 数据来自 /api/chassis/artifacts
+function drawChassisArtifacts(ctx) {
+  if (!chArtifacts) return;
+  // 禁行带(带状:中轴 start→end + half_width)
+  for (const z of (chArtifacts.forbidden || [])) {
+    const a = z.area; if (!a || !a.start || !a.end) continue;
+    const dx = a.end.x - a.start.x, dy = a.end.y - a.start.y;
+    const L = Math.hypot(dx, dy) || 1;
+    const nx = -dy / L * a.half_width, ny = dx / L * a.half_width;
+    const [ax, ay] = chWorldToPx(a.start.x + nx, a.start.y + ny);
+    const [bx, by] = chWorldToPx(a.end.x + nx, a.end.y + ny);
+    const [cx, cy] = chWorldToPx(a.end.x - nx, a.end.y - ny);
+    const [dx2, dy2] = chWorldToPx(a.start.x - nx, a.start.y - ny);
+    ctx.beginPath();
+    ctx.moveTo(ax, ay); ctx.lineTo(bx, by); ctx.lineTo(cx, cy); ctx.lineTo(dx2, dy2);
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(224,72,62,0.15)';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(224,72,62,0.55)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+  // 虚拟轨道
+  ctx.strokeStyle = 'rgba(46,204,160,0.75)';
+  ctx.lineWidth = 3;
+  for (const t of (chArtifacts.tracks || [])) {
+    if (!t.start || !t.end) continue;
+    const [ax, ay] = chWorldToPx(t.start.x, t.start.y);
+    const [bx, by] = chWorldToPx(t.end.x, t.end.y);
+    ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(bx, by); ctx.stroke();
+  }
+  // 点位标注
+  for (const poi of (chArtifacts.pois || [])) {
+    const ps = poi.pose; if (!ps) continue;
+    const name = poi.metadata?.display_name || poi.id.slice(0, 4);
+    const [x, y] = chWorldToPx(ps.x, ps.y);
+    ctx.fillStyle = '#f5c542';
+    ctx.beginPath(); ctx.arc(x, y, 3, 0, Math.PI * 2); ctx.fill();
+    // 朝向短线(带 yaw 的点位)
+    if (typeof ps.yaw === 'number' && Math.abs(ps.yaw) > 0.01) {
+      ctx.strokeStyle = '#f5c542'; ctx.lineWidth = 1.2;
+      ctx.beginPath(); ctx.moveTo(x, y);
+      ctx.lineTo(x + Math.cos(-ps.yaw) * 9, y + Math.sin(-ps.yaw) * 9); ctx.stroke();
+    }
+    ctx.font = '10px sans-serif';
+    ctx.fillStyle = 'rgba(0,0,0,0.75)';
+    ctx.fillText(name, x + 5, y - 4);
+    ctx.fillStyle = '#f5c542';
+    ctx.fillText(name, x + 4, y - 5);
+  }
+}
+
 function drawChassisOverlay(p, laser) {
   if (!chMapInfo || !$mapOverlay.width) return;
   const ctx = $mapOverlay.getContext('2d');
   ctx.clearRect(0, 0, $mapOverlay.width, $mapOverlay.height);
+  drawChassisArtifacts(ctx);
   // 激光点(角度相对机器人正前方,逆时针为正)
   ctx.fillStyle = '#2f7fe0';
   const cy = Math.cos(p.yaw), sy = Math.sin(p.yaw);
@@ -1883,11 +1937,13 @@ async function refreshMap(force = false) {
   API.chPois().then(d => { chPoisList = d.pois || []; renderPoiList(); })
     .catch(() => {});
   API.chDocks().then(d => { chDocksList = d.docks || []; }).catch(() => {});
+  API.chArtifacts().then(d => { chArtifacts = d; }).catch(() => {});
   API.chMaxSpeedGet().then(d => { document.getElementById('chMaxSpeed').value = d.max_moving_speed; })
     .catch(() => {});
 }
 
 let chPoisList = [];
+let chArtifacts = null;   // {tracks, forbidden, pois} 底盘工件(RoboStudio 导入)
 let chDocksList = [];
 function renderPoiList() {
   const box = document.getElementById('poiList');

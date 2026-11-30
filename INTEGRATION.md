@@ -1,7 +1,7 @@
 # 裁剪机构接入 — Jetson WebSocket 版(2026-11-11 已实装)
 
 > 本文取代旧的 HTTP 桥(10.245.169.20:8100/Modbus)方案 —— 该桥已废弃。
-> 现在裁剪机构由 **Jetson 直控**: `10.245.169.248`(root, 密码存本机 ~/.jetson_pw 不入库)
+> 现在裁剪机构由 **Jetson 直控**: `172.28.31.127`(root, 密码存本机 ~/.jetson_pw 不入库)
 > 上的 `/ssd/control/ws_control.py`,通过 **WebSocket :8765** 收 JSON 指令、
 > 回动作完成。机器人侧不再需要任何中间桥。
 
@@ -10,7 +10,7 @@
 ## 1. 架构与协议速览
 
 ```
-webapp(flow.py) ── CutterFlow ── CutterWS ── ws://10.245.169.248:8765
+webapp(flow.py) ── CutterFlow ── CutterWS ── ws://172.28.31.127:8765
                                                      │ Jetson: /ssd/control/ws_control.py
                                                      ├─ 推杆(左限位=剪切 / 右限位=回位)
                                                      └─ 升降台(上/下限位开关 + 按圈数走脉冲)
@@ -151,7 +151,7 @@ webapp(flow.py) ── CutterFlow ── CutterWS ── ws://10.245.169.248:876
 
 ## 5. 现场启动清单(按顺序)
 
-1. **Jetson**: `ssh root@10.245.169.248` → `cd /ssd/control` →
+1. **Jetson**: `ssh root@172.28.31.127` → `cd /ssd/control` →
    起 `ws_control.py`(需 485 硬件在位;当前**未在跑**)
 2. 网页「✂️ 裁剪机构」→「查状态」应显示 `busy:false`(readiness 也会探)
 3. 按上节标定中间点(如双控台已确认 11 圈准,可跳过)

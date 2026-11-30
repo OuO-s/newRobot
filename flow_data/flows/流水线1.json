@@ -581,7 +581,7 @@
   "cutter": {
     "enabled": false,
     "sim": false,
-    "ws_url": "ws://10.245.169.248:8765",
+    "ws_url": "ws://172.28.31.127:8765",
     "middle_revs": 11.0,
     "push_timeout_s": 90.0,
     "lift_timeout_s": 60.0

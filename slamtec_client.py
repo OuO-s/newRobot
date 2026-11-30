@@ -84,9 +84,14 @@ class SlamtecChassis:
                 flags.append("with_yaw")
             move_options["yaw"] = yaw
         if ignore_dynamic:
+            # 双 flag:REST 文档(docs.slamtec.com)枚举里只有 find_path_ignoring_dynamic_
+            # obstacles(11-30 实锤);avoid_path_… 来自飞书 FAQ,固件不严格校验会静默忽略,
+            # 两个都带上,枚举内的生效(2026-10-27 实证未知 flag 不报 400)。
             flags = move_options.setdefault("flags", [])
-            if "avoid_path_ignoring_dynamic_obstacles" not in flags:
-                flags.append("avoid_path_ignoring_dynamic_obstacles")
+            for f in ("find_path_ignoring_dynamic_obstacles",
+                      "avoid_path_ignoring_dynamic_obstacles"):
+                if f not in flags:
+                    flags.append(f)
         # 速度比例(官方 move_options.speed_ratio,插件>=4.5.4):本次导航最大速=全局上限×比例
         if speed_ratio is not None:
             move_options["speed_ratio"] = max(0.1, min(1.0, float(speed_ratio)))
@@ -252,6 +257,16 @@ class SlamtecChassis:
     def get_laserscan(self) -> dict:
         """当前激光帧 {pose:{x,y,yaw...}, laser_points:[{angle,distance,valid}]}。"""
         return self._request("GET", "/api/core/system/v1/laserscan").json()
+
+    def get_lines(self, usage: str = "tracks") -> list:
+        """虚拟线段(usage: tracks=虚拟轨道 / walls=虚拟墙)。
+        [{start:{x,y}, end:{x,y}, id, metadata}] — RoboStudio 一键导入后 REST 可读。"""
+        return self._request("GET", f"/api/core/artifact/v1/lines/{usage}").json()
+
+    def get_rect_areas(self, usage: str = "forbidden_area") -> list:
+        """矩形区域(本机固件实测仅认 forbidden_area,文档其余枚举 400)。
+        [{area:{start:{x,y}, end:{x,y}, half_width}, id, metadata, usage}] — 带状区(中轴+半宽)。"""
+        return self._request("GET", f"/api/core/artifact/v1/rectangle-areas/{usage}").json()
 
     def get_pois(self) -> list:
         """RoboStudio 存的点位(兴趣点):[{id, metadata:{display_name}, pose}]。"""

@@ -89,7 +89,7 @@ _POSE_PORT = 7100
 POSE_YOLO_ENV_PY = "/home/user/tianlian/old/tianlian/yolo11_env/bin/python"
 POSE_YOLO_ENV_SITE = ("/home/user/tianlian/old/tianlian/yolo11_env/"
                       "lib/python3.10/site-packages")
-# 多检测模型: models/ 内 *.pt 可在网页热切换(海带 2026-11-21 新增),
+# 多检测模型: models/ 内 *.pt 可在网页热切换(海带 11-21 / 卫龙箱内 pose_v5 11-30 新增),
 # 上次选择持久化在 active_model.txt, 物料检测页与双臂流水线吸料共用同一服务。
 POSE_MODELS_DIR = Path(__file__).resolve().parent / "models"
 POSE_POINTER_FILE = POSE_MODELS_DIR / "active_model.txt"
@@ -97,6 +97,7 @@ POSE_MODEL_LABELS = {          # 展示名; 未列出的文件直接显示文件
     "weilong_pose_best.pt": "魔芋爽袋 896(卫龙 · 默认)",
     "weilong_pose_best_20261005_896.pt": "魔芋爽袋 896(10-05 备份)",
     "haidai_best.pt": "海带(凤池) 640 · 2026-11-21",
+    "weilong_pose_v5_best.pt": "魔芋爽袋 箱内 960(pose_v5 · 11-27, conf≥0.5)",
 }
 
 # camera_bridge 子进程(ROS2 彩色话题直订阅 → 本地 HTTP 帧服务)。
@@ -1026,6 +1027,26 @@ async def chassis_map(refresh: bool = False):
     buf = BytesIO()
     img.transpose(Image.FLIP_TOP_BOTTOM).save(buf, "PNG")
     return StreamingResponse(iter([buf.getvalue()]), media_type="image/png")
+
+
+@app.get("/api/chassis/artifacts")
+async def chassis_artifacts():
+    """底盘地图工件一次拉全:虚拟轨道(tracks)/禁行带(forbidden_area)/点位。
+    RoboStudio 一键导入后 REST 可读(2026-11-30 实测);sensor_disable_area 本机固件 400 不认。"""
+    if not STATE.chassis_obj:
+        raise _err("底盘未连接", 409)
+    out = {"tracks": [], "forbidden": [], "pois": []}
+    for key, fn, arg in (("tracks", STATE.chassis_obj.get_lines, "tracks"),
+                         ("forbidden", STATE.chassis_obj.get_rect_areas, "forbidden_area")):
+        try:
+            out[key] = await _call(fn, arg)
+        except SlamtecError as e:
+            out[key] = {"error": str(e)}
+    try:
+        out["pois"] = await _call(STATE.chassis_obj.get_pois)
+    except SlamtecError as e:
+        out["pois"] = {"error": str(e)}
+    return out
 
 
 @app.get("/api/chassis/map_info")
