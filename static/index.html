@@ -43,6 +43,7 @@
     <button class="tab" data-tab="flow">🦾 双臂流水线</button>
     <button class="tab" data-tab="camera">📷 相机</button>
     <button class="tab" data-tab="chassis">🚗 底盘</button>
+    <button class="tab" data-tab="tour">🚗🦾 底盘流水线协作</button>
   </nav>
 
   <main>
@@ -392,6 +393,13 @@
               <option value="corridor">分段走廊</option>
             </select>
           </label>
+          <label>返回
+            <select id="pkReturn">
+              <option value="safe">吸完原路返回扫描位</option>
+              <option value="none">吸完不动(旧行为)</option>
+            </select>
+          </label>
+          <label title="扫描后对每袋试做一次逆解规划(不动臂),表内标出不可达的袋"><input type="checkbox" id="pkPrecheck" /> 扫描后预检</label>
           <label>下压mm <input id="pkPress" type="number" min="0" max="10" step="1" value="0" size="3" /></label>
           <label>保持s <input id="pkHold" type="number" min="0" max="30" step="0.5" value="2" size="3" /></label>
           <label>真空
@@ -421,7 +429,7 @@
         </div>
         <div id="pkScanInfo" class="muted" style="margin-bottom:6px;">先手动把臂移到货架全景视角,存扫描位;之后扫描会自动回到该视角。</div>
         <table class="pttab" id="pkBagTable" style="display:none;">
-          <thead><tr><th>#</th><th>层</th><th>正/反</th><th>conf</th><th>z(mm)</th><th>袋心基座(x,y,z mm)</th><th>动作</th></tr></thead>
+          <thead><tr><th>#</th><th>层</th><th>正/反</th><th>conf</th><th>z(mm)</th><th>袋心基座(x,y,z mm)</th><th>状态</th><th>动作</th></tr></thead>
           <tbody></tbody>
         </table>
       </div>
@@ -430,11 +438,13 @@
         <h3>吸取任务</h3>
         <div class="row">
           <span id="pkPhase" class="badge off">空闲</span>
+          <button id="pkReturnBtn" class="primary" title="从当前位一段笛卡尔直线回扫描位(逆解失败即停)">↩ 回扫描位</button>
           <button id="pkStop" class="danger">⏹ 停止(段间)</button>
         </div>
         <div class="pk-progress"><div id="pkBar"></div></div>
         <pre id="pkLog" class="posebox">-</pre>
-        <p class="muted">干跑只规划不动臂;实吸前请先干跑看走廊计划。中途硬停用顶部 ⛔(断电级)。</p>
+        <p class="muted">干跑只规划不动臂;实吸前请先干跑看走廊计划。吸完默认沿下探来路原路返回扫描位(可在上方『返回』关掉)。
+        中途硬停用顶部 ⛔(断电级)。</p>
       </div>
 
       <div class="card">
@@ -602,6 +612,19 @@
           <label>角度上限° <input id="flMaxCorrDeg" type="number" min="1" max="45" step="1" value="10" size="3" title="单次旋转修正上限,超此值停线分型" /></label>
           <label>修正步数 <input id="flIter" type="number" min="1" max="4" step="1" value="2" size="2" /></label>
           <label>测帧中值 <input id="flFrames" type="number" min="1" max="5" step="1" value="3" size="2" /></label>
+          <label title="『启动测一次』模式下:右臂启动PBVS 定标出的 Δ(含码转)按两臂基座关系换算(x 同号、y/z 取反)后,同时应用到左臂全部路点;左臂首轮先等右臂量完再动,自身闸门跳过。只在裁剪方案的双臂整线生效;右臂未定标时左臂按自身 PBVS 配置处理。随本卡保存,按方案独立"><input type="checkbox" id="flShareStartup" /> 左臂沿用右臂启动误差</label>
+          <label title="启动测一次模式:勾选=把实测的码姿态变化当真转角,定标时把该臂全部路点姿态一并转过去(整机挪动带角度的场景);取消=只按实测平移量定标,码姿态读数不参与、也不会因它停线。小码远距时码的倾斜姿态噪声有好几度,只测平移请取消。随本卡保存,按方案独立"><input type="checkbox" id="flRotProp" checked /> 定标连带码旋转</label>
+          <label title="传播旋转轴(『定标连带码旋转』勾选时生效):任意轴=完整实测姿态变化;只留 Rx/Ry/Rz=只保留绕该基座轴的转角,其余轴的读数不传播也不停线。臂基座系里 y 是上下高度轴:绕 Y=整机停歪的朝向(最稳),绕 X/Z 是倾斜噪声">
+            传播旋转轴
+            <select id="flRotAxis">
+              <option value="any">任意轴</option>
+              <option value="x">只留 Rx</option>
+              <option value="y">只留 Ry</option>
+              <option value="z">只留 Rz</option>
+            </select>
+          </label>
+          <label title="旋转传播死区:保留轴上的转角小于它就不传播(只平移)。小码远距时 Ry 的读数噪声约 ±1.4°,死区要高于它">旋转死区° <input id="flRotMin" type="number" min="0.5" max="45" step="0.5" value="0.5" size="3" /></label>
+          <label title="启动测一次模式:勾选=只校基座系 x/z 的位移,y 当 0(不判收敛、不修、不进 Δ)。y 是上下高度轴(左右臂相机都从正上方看平放的码,光轴沿 y),y 就是码到相机的距离,小码远距时最不准(两次测量间 ±4mm);整机停靠误差在水平的 x/z 上,高度不变。随本卡保存,按方案独立"><input type="checkbox" id="flIgnoreY" /> 忽略 y(只校 x/z)</label>
           <button id="flSaveCfg" class="primary">💾 保存</button>
         </div>
         <p class="muted">T1: 到对准观察位测一次码位置,Δ=实测−参考 ≤ 容差直接过,超差在基座系
@@ -616,13 +639,17 @@
         <h3>PBVS 参考(每臂一处)</h3>
         <p class="muted"><b>流水线3(裁剪)</b>:启动时先校准一次 —— 左右臂各自到观察位测一次,
           Δ 立即平移该臂全部示教点位,<b>本轮所有动作·所有轮次都带修正,过程中不再测</b>;
-          勾掉『启用』=该臂完全不做 PBVS。<b>经典流程(流水线1/2)</b>:每轮到观察位各测各的。
+          勾掉『启用』=该臂完全不做 PBVS。勾了参数卡的『左臂沿用右臂启动误差』=左臂不自己测,
+          首轮先等右臂定标,再把同一 Δ 换算到左臂基座系后应用到左臂全部点位(右臂没定标则左臂照旧)。
+          勾『跳过视觉吸取』=左臂 A1 到位后不吸取,直接去 A2(只看放料位)。
+          <b>经典流程(流水线1/2)</b>:每轮到观察位各测各的。
           观察位: 左臂 = 流水线3 的 <b>A2 点2(放料区)</b>/经典 A1 末点(中间件);
           右臂 = 流水线3 的 <b>B2 点1(取料就位位)</b>/经典 B1 末点(中间件)。
           记录参考 = 手动把该臂移到观察位(码在画面中央)再点"记录"。</p>
         <h4 id="flPBVSLTitle">🦾 左臂 PBVS</h4>
         <div class="row">
           <label title="停用=该臂不做 PBVS:按示教关节回放,不测码不修正(改完对下次启动生效,运行中的流水线不变)"><input type="checkbox" id="flEnL" checked /> 启用 PBVS</label>
+          <label title="勾选=流水线左臂循环里 A1 到位后不检测、不吸取,直接去 A2(A2 处只发断真空指令,令牌/机构时序不变)。只测 PBVS/放料位用;按方案独立保存,改完对下次启动生效"><input type="checkbox" id="flSkipPickL" /> 跳过视觉吸取</label>
           <label>码类型
             <select id="flLMkType">
               <option value="aruco">ArUco</option>
@@ -940,9 +967,118 @@
         </div>
       </div>
     </section>
+
+    <!-- ===== 底盘流水线协作: 底盘到站 → 双臂到位姿态 → 流水线 → 双臂离开姿态 → 下一站 ===== -->
+    <section id="tab-tour" class="panel">
+      <div class="tu-body">
+        <div class="tu-col">
+          <div class="card">
+            <h3>🚗🦾 协作状态 <span id="tuState" class="badge off">未运行</span></h3>
+            <div class="row">
+              <span>机器人 <span id="tuRobot" class="badge off">未连接</span></span>
+              <span>底盘 <span id="tuChassis" class="badge off">未连接</span></span>
+              <button id="tuChassisConnect">🔌 连接底盘</button>
+            </div>
+            <div class="kv">
+              <span>流水线方案</span><b id="tuFlowName">-</b>
+              <span>进度</span><b id="tuProgress">-</b>
+              <span>当前步</span><b id="tuStep">-</b>
+              <span>总耗时</span><b id="tuElapsed">-</b>
+              <span>双臂</span><b id="tuArms">-</b>
+              <span>流水线</span><b id="tuFlowBrief">-</b>
+            </div>
+            <div class="tu-timeline" id="tuTimeline"></div>
+            <div class="row">
+              <button id="tuStart" class="primary">▶ 启动协作</button>
+              <button id="tuPause" disabled>⏸ 停下(可继续)</button>
+              <button id="tuTerminate" class="danger" disabled>■ 终止</button>
+            </div>
+            <div class="tu-pause" id="tuPauseBox" style="display:none">
+              <div id="tuPauseReason"></div>
+              <div class="row" id="tuActions"></div>
+            </div>
+            <pre class="posebox" id="tuLog">-</pre>
+          </div>
+          <div class="card">
+            <h3>📋 协作日志</h3>
+            <div id="tuLive"><p class="tu-note">暂无记录</p></div>
+            <details>
+              <summary>日志文件(每步一行,可导出)</summary>
+              <div id="tuLogs"></div>
+              <button id="tuRefreshLogs">刷新日志列表</button>
+              <a class="btn-link" href="/api/tour/logs/export_all" download>⬇ 导出全部(合并 CSV)</a>
+            </details>
+          </div>
+        </div>
+        <div class="tu-col">
+          <div class="card">
+            <h3>🧭 路线(按顺序逐站)</h3>
+            <div class="row">
+              <select id="tuPoiSel" class="tu-lock"></select>
+              <button id="tuRouteAddPoi" class="tu-lock">➕ 星标入队</button>
+              <button id="tuRouteAddPose" class="tu-lock">📍 当前位姿入队</button>
+              <button id="tuRouteDefault" class="tu-lock">↺ 恢复默认路线(0→1…5→0)</button>
+            </div>
+            <div id="tuRoute"></div>
+            <div class="row">
+              <label>圈数 <input id="tuRounds" class="tu-lock" type="number" min="0" max="999" style="width:5em" title="路线整体重复几圈;0=无限循环(需人工终止)"></label>
+              <label>每站流水线轮次 <input id="tuFlowRounds" class="tu-lock" type="number" min="1" max="99" style="width:4em" title="每个工位流水线跑满几轮算干完(干完才去下一站)"></label>
+            </div>
+            <p class="tu-note">默认 0→1→2→3→4→5→0:勾「跑流水线」的站到站后执行(到位姿态→流水线→离开姿态),不勾的站(如 0 号点)只停靠。坐标取自底盘星标,启动时按星标最新数据刷新。</p>
+          </div>
+          <div class="card">
+            <h3>🦾 姿态(所有站点共用)</h3>
+            <div class="row">
+              <label>双臂顺序
+                <select id="tuArmOrder" class="tu-lock">
+                  <option value="both">同时走</option>
+                  <option value="left_first">先左后右</option>
+                  <option value="right_first">先右后左</option>
+                </select>
+              </label>
+            </div>
+            <div class="tu-pose-grid" id="tuPoseGrid"></div>
+            <p class="tu-note"><b>到位姿态</b>=到站后、流水线开工前;<b>离开姿态</b>=流水线完成后、行驶前(启动时两臂不在离开姿态会先摆一次,每次行驶前都会自检)。📌 把该臂当前关节位记为这个姿态;▶ 单臂试走(顶栏速度),首次请低速。两臂之间没有碰撞检测,姿态请示教成互不相撞。</p>
+          </div>
+          <div class="card">
+            <h3>🏭 流水线方案(所有站点跑同一套)</h3>
+            <div class="row">
+              <select id="tuFlowSel" class="tu-lock"></select>
+              <button id="tuOpenFlow">→ 去流水线页调试</button>
+            </div>
+            <div id="tuFlowReady"></div>
+          </div>
+          <div class="card">
+            <h3>🛤️ 导航与到位判定</h3>
+            <div class="row">
+              <select id="tuNavMode" class="tu-lock" title="与 🚗底盘页「沿轨导航」同一份记忆,两边一致">
+                <option value="0">关 — 自动规划(避障)</option>
+                <option value="1">沿轨道 · 遇障停等</option>
+                <option value="2">沿轨道 · 遇障绕行</option>
+                <option value="3">沿轨道 · 忽略动障直行 ⚠️</option>
+              </select>
+              <select id="tuSpeedRatio" class="tu-lock" title="本次导航最大速度=全局上限×比例">
+                <option value="1">速度 100%</option>
+                <option value="0.75">速度 75%</option>
+                <option value="0.5">速度 50%</option>
+                <option value="0.3">速度 30%</option>
+                <option value="0.15">速度 15%</option>
+              </select>
+            </div>
+            <div class="row">
+              <label>单段超时(s) <input id="tuLegTimeout" class="tu-lock" type="number" min="10" max="3600" style="width:5em"></label>
+              <label>到位容差(cm) <input id="tuArriveTol" class="tu-lock" type="number" min="1" max="50" step="1" style="width:4em"></label>
+              <label>朝向容差(°) <input id="tuArriveTolDeg" class="tu-lock" type="number" min="0.5" max="90" step="0.5" style="width:4em"></label>
+              <label>偏差自动重走 <input id="tuArriveRetries" class="tu-lock" type="number" min="0" max="3" style="width:3em"> 次</label>
+            </div>
+            <p class="tu-note">到位判定从严:导航动作<b>成功</b>且实测位置/朝向都在容差内才算到站;偏差先自动重走,仍超差就暂停(可「重新前往」或确认无误后「忽略偏差」),不会伸臂。</p>
+          </div>
+        </div>
+      </div>
+    </section>
   </main>
 
   <div id="toast" class="toast"></div>
-  <script src="/static/app.js?v=20261126-liftspd"></script>
+  <script src="/static/app.js?v=20261201-tour4"></script>
 </body>
 </html>

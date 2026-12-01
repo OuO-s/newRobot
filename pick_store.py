@@ -33,6 +33,8 @@ DEFAULTS: dict = {
     "conf": 0.5,
     "hover_mm": 6.0,             # 终点 = 袋面 + hover
     "motion_mode": "direct",     # direct=扫描位→袋心一段直线 / corridor=分段走廊
+    "return_mode": "safe",       # safe=吸完沿下探来路原路返回 / none=吸完不动
+    "precheck_after_scan": True, # 扫描后逐袋 dry-IK 预检(表内标可达)
     "cruise_clearance_mm": 40.0, # 越顶走廊 = 最高袋面 + clearance
     "press_mm": 0.0,             # 到位后下压(0..10,首跑默认 0)
     "max_press_mm": 10.0,
@@ -123,6 +125,10 @@ def update_config(patch: dict) -> dict:
             raise ValueError("cam_role 只能是 left/head/right")
         if k == "motion_mode" and v not in ("direct", "corridor"):
             raise ValueError("motion_mode 只能是 direct/corridor")
+        if k == "return_mode" and v not in ("none", "safe"):
+            raise ValueError("return_mode 只能是 none/safe")
+        if k == "precheck_after_scan":
+            v = bool(v)
         if k == "vacuum":
             v = {"mode": str(v.get("mode", "manual")),
                  "gripper_position": float(v.get("gripper_position", 0)),

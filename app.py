@@ -54,8 +54,8 @@ from teach_store import TEACH_DIR, TeachFile
 
 import pick_store
 from depth_provider import DepthError, DepthProvider
-from pick_flow import (PickJob, compute_align_residual, quat_to_rpy_deg,
-                       scan_once)
+from pick_flow import (PickJob, compute_align_residual, precheck_rows,
+                       quat_to_rpy_deg, scan_once)
 
 import flow_runlog
 import flow_store
@@ -65,6 +65,9 @@ import cutter_client
 from cutter_client import CutterError
 from flow import (ArmLoop, FlowError, FlowRunner, fix_align_gate,
                   goto_align_ref, record_align_ref, test_align_gate)
+import tour
+import tour_store
+from tour import TourDeps, TourError, TourRunner
 
 STATE = AppState()
 
@@ -80,6 +83,11 @@ _PICK_LOCK = threading.Lock()
 _FLOW = FlowRunner()
 _TEST_PLAY: dict = {}          # 单动作试跑 {"runner","loop","thread"}
 _TEST_PLAY_LOCK = threading.Lock()
+
+# 底盘流水线协作(2026-12-01): 底盘到站 → 双臂到位姿态 → 流水线 → 双臂离开姿态
+# → 下一站。编排器 tour.py / 配置 tour_store.py;运行/暂停期间占用底盘、双臂和流水线。
+TOUR_LOG_DIR = Path(__file__).resolve().parent / "logs" / "chassis_tour"
+_TOUR = TourRunner(TOUR_LOG_DIR)
 
 # pose_service 子进程(物料检测)
 _POSE_PROC: Optional[subprocess.Popen] = None
@@ -379,6 +387,39 @@ def _speed_of(arm: str, explicit: Optional[int] = None) -> int:
     return speed_store.get_speed(arm)
 
 
+# ---- 底盘流水线协作互锁(仅协作启动后生效;未启动时对既有接口零影响) ----
+def _tour_guard():
+    """协作运行中: 拒绝会与协作抢底盘/臂/流水线的手动操作。
+    暂停中放行(人工处理卡滞: 点动、升降、阀、改参数都行)。"""
+    if _TOUR.running:
+        raise _err("底盘流水线协作运行中,先 ⏸暂停 或 ■终止 协作", 409)
+
+
+def _tour_guard_active():
+    """协作运行或暂停中一律拒绝: 会自己跑一段的长任务(流水线/试跑/巡逻/
+    一步到位)和换方案 —— 恢复协作时不让它撞上正忙着的流水线或被换掉的方案。"""
+    if _TOUR.active:
+        raise _err("底盘流水线协作进行中(运行/暂停),先 ■终止 协作", 409)
+
+
+def _tour_guard_arm():
+    """臂运动: 运行中拒绝;暂停中仅当停在「行驶/到位校验」步时拒绝 ——
+    那时两臂已收好正等着行驶,不许再动。"""
+    if _TOUR.running:
+        raise _err("底盘流水线协作运行中,先 ⏸暂停 或 ■终止 协作", 409)
+    if _TOUR.arm_manual_blocked:
+        raise _err("协作暂停中且双臂已收好待行驶,请勿手动动臂"
+                   "(确需动臂先 ■终止协作)", 409)
+
+
+def _tour_guard_chassis():
+    """底盘运动: 运行中拒绝;暂停中仅当停在「行驶/到位校验」步(臂已收好)
+    时放行,便于人工遥控脱困;其余暂停点臂可能伸在外面,一律拒绝。"""
+    if _TOUR.active and not _TOUR.chassis_manual_ok:
+        raise _err("底盘流水线协作进行中(双臂可能未收回),禁止手动移动底盘;"
+                   "需要先 ■终止协作", 409)
+
+
 # ===========================================================================
 # 生命周期
 # ===========================================================================
@@ -387,6 +428,7 @@ async def lifespan(app: FastAPI):
     threading.Thread(target=_auto_resume, name="auto_resume",
                      daemon=True).start()
     yield
+    _TOUR.shutdown()               # 协作在跑: 停运行线程,行驶中先取消导航
     _stop_pose_proc()
     _PICK_PROVIDER.shutdown()      # 释放深度租约
     STATE.shutdown()
@@ -408,7 +450,7 @@ app.add_middleware(
 # ===========================================================================
 @app.get("/api/health")
 def health():
-    pose_alive = _pose_proc.poll() is None if _POSE_PROC else False
+    pose_alive = _POSE_PROC.poll() is None if _POSE_PROC else False
     return {
         "ok": True,
         "robot_connected": STATE.robot is not None,
@@ -451,6 +493,7 @@ async def connect_robot(body: ConnectBody):
 
 @app.post("/api/disconnect")
 def disconnect_robot():
+    _tour_guard_active()
     STATE.disconnect_robot()
     return {"ok": True}
 
@@ -543,6 +586,7 @@ def speed_set(body: SpeedBody):
 # ===========================================================================
 @app.post("/api/arm/power_on")
 async def arm_power_on(body: ArmPowerBody):
+    _tour_guard_arm()
     if not STATE.robot:
         raise _err("机器人未连接", 409)
     try:
@@ -553,6 +597,7 @@ async def arm_power_on(body: ArmPowerBody):
 
 @app.post("/api/arm/power_off")
 async def arm_power_off(body: ArmPowerBody):
+    _tour_guard_arm()
     if not STATE.robot:
         raise _err("机器人未连接", 409)
     try:
@@ -561,9 +606,20 @@ async def arm_power_off(body: ArmPowerBody):
         raise _err(str(e), 502)
 
 
+def _patrol_stop_flag():
+    """只置巡逻停止标志,不碰底盘(急停处理函数自己会取消底盘动作)。"""
+    st = PATROL.get("st")
+    if st and st.get("running"):
+        st["stop"] = True
+
+
 @app.post("/api/arm/emergency_stop")
 async def arm_emergency_stop():
+    _TOUR.abort("急停")                     # 协作终止(不可恢复),运行线程随即退出
     _FLOW.abort("急停")                     # 流水线在段边界停下
+    # 巡逻(2026-12-01 顺带加固): 急停要连巡逻一起停 —— 否则下面取消动作会被
+    # _patrol_wait_action 当成"该段已完成"而继续去下一点
+    _patrol_stop_flag()
     if _PICK_JOB is not None and not _PICK_JOB._done:
         _PICK_JOB.abort_event.set()
     if _TEST_PLAY.get("runner") is not None:
@@ -597,6 +653,7 @@ async def lift_info():
 
 @app.post("/api/lift/move")
 async def lift_move(body: LiftMoveBody):
+    _tour_guard()
     if not STATE.robot:
         raise _err("机器人未连接", 409)
     try:
@@ -608,6 +665,7 @@ async def lift_move(body: LiftMoveBody):
 
 @app.post("/api/lift/velocity")
 async def lift_velocity(body: LiftVelocityBody):
+    _tour_guard()
     if not STATE.robot:
         raise _err("机器人未连接", 409)
     try:
@@ -629,6 +687,7 @@ async def lift_stop():
 
 @app.post("/api/lift/homing")
 async def lift_homing():
+    _tour_guard()
     if not STATE.robot:
         raise _err("机器人未连接", 409)
     try:
@@ -652,6 +711,7 @@ async def lift_clear_error():
 # ===========================================================================
 @app.post("/api/waist/move")
 async def waist_move(body: WaistBody):
+    _tour_guard()
     if not STATE.robot:
         raise _err("机器人未连接", 409)
     try:
@@ -663,6 +723,7 @@ async def waist_move(body: WaistBody):
 
 @app.post("/api/head/move")
 async def head_move(body: WaistBody):
+    _tour_guard()
     if not STATE.robot:
         raise _err("机器人未连接", 409)
     try:
@@ -761,6 +822,7 @@ async def arm_joint_jog(body: JointJogBody):
     缓存(本地毫秒级);起步/游标失效时,新鲜缓存(≤150ms)可直接当
     反馈起步,拿不到才回退 :8000 阻塞读(风暴期 0.6~5s)。
     """
+    _tour_guard_arm()
     if not STATE.robot:
         raise _err("机器人未连接", 409)
     arm = _normalize_arm(body.arm)
@@ -980,6 +1042,7 @@ async def chassis_connect(body: ChassisConnectBody):
 
 @app.post("/api/chassis/disconnect")
 def chassis_disconnect():
+    _tour_guard_active()
     STATE.disconnect_chassis()
     return {"ok": True}
 
@@ -1168,6 +1231,7 @@ async def chassis_poi_import(body: ChassisPoiImportBody):
 
 @app.post("/api/chassis/move_to")
 async def chassis_move_to(body: ChassisMoveToBody):
+    _tour_guard_chassis()
     if not STATE.chassis_obj:
         raise _err("底盘未连接", 409)
     mode = int(body.mode or 0)
@@ -1185,6 +1249,7 @@ async def chassis_move_to(body: ChassisMoveToBody):
 
 @app.post("/api/chassis/joystick")
 async def chassis_joystick(body: ChassisJoystickBody):
+    _tour_guard_chassis()
     if not STATE.chassis_obj:
         raise _err("底盘未连接", 409)
     try:
@@ -1197,6 +1262,11 @@ async def chassis_joystick(body: ChassisJoystickBody):
 
 @app.post("/api/chassis/cancel")
 async def chassis_cancel():
+    if _TOUR.driving:
+        # 协作行驶中: 裸取消会被协作判成"行驶被取消"而停在半路,不如整个暂停
+        # (可继续)。非行驶步底盘本就空闲,取消是无操作,不必打断协作 ——
+        # 遥控摇杆松手时前端也会调本接口,不能一概当成"用户要停协作"。
+        return _TOUR.pause("底盘页⏹")
     if not STATE.chassis_obj:
         return {"ok": True}
     try:
@@ -1208,6 +1278,7 @@ async def chassis_cancel():
 
 @app.post("/api/chassis/rotate_to")
 async def chassis_rotate_to(body: ChassisRotateBody):
+    _tour_guard_chassis()
     if not STATE.chassis_obj:
         raise _err("底盘未连接", 409)
     try:
@@ -1219,6 +1290,7 @@ async def chassis_rotate_to(body: ChassisRotateBody):
 
 @app.post("/api/chassis/go_home")
 async def chassis_go_home(body: ChassisGoHomeBody):
+    _tour_guard_chassis()
     if not STATE.chassis_obj:
         raise _err("底盘未连接", 409)
     try:
@@ -1231,6 +1303,7 @@ async def chassis_go_home(body: ChassisGoHomeBody):
 @app.post("/api/chassis/set_pose")
 async def chassis_set_pose(body: ChassisSetPoseBody):
     """手动重定位:告诉底盘"我现在在地图的 (x, y, yaw)"。"""
+    _tour_guard_chassis()
     if not STATE.chassis_obj:
         raise _err("底盘未连接", 409)
     try:
@@ -1246,6 +1319,7 @@ async def chassis_set_pose(body: ChassisSetPoseBody):
 @app.post("/api/chassis/relocalize")
 async def chassis_relocalize():
     """自动重定位:底盘原地旋转重建定位(会动,慎用)。"""
+    _tour_guard_chassis()
     if not STATE.chassis_obj:
         raise _err("底盘未连接", 409)
     try:
@@ -1258,6 +1332,7 @@ async def chassis_relocalize():
 @app.post("/api/chassis/map_save")
 async def chassis_map_save():
     """当前运行时地图持久化为设备内置 stcm。"""
+    _tour_guard()
     if not STATE.chassis_obj:
         raise _err("底盘未连接", 409)
     try:
@@ -1270,6 +1345,7 @@ async def chassis_map_save():
 @app.post("/api/chassis/map_reload")
 async def chassis_map_reload():
     """用设备内置 stcm 覆盖当前运行时地图。"""
+    _tour_guard()
     if not STATE.chassis_obj:
         raise _err("底盘未连接", 409)
     try:
@@ -1330,6 +1406,7 @@ async def chassis_max_speed_get():
 @app.post("/api/chassis/max_speed")
 async def chassis_max_speed_set(body: ChassisMaxSpeedBody):
     """设置导航最大速度(即时生效,影响点导航/沿轨/巡逻;读回校验)。"""
+    _tour_guard()
     if not STATE.chassis_obj:
         raise _err("底盘未连接", 409)
     if not 0.05 <= body.max_moving_speed <= 3.0:
@@ -1382,6 +1459,7 @@ async def chassis_action(action_id: int):
 @app.post("/api/chassis/mapping")
 async def chassis_mapping(body: ChassisMappingBody):
     """开/关建图模式(开启后移动会持续更新运行时地图,建议配合保存 stcm)。"""
+    _tour_guard()
     if not STATE.chassis_obj:
         raise _err("底盘未连接", 409)
     try:
@@ -1608,6 +1686,7 @@ def _patrol_public(st: dict | None) -> dict:
 
 @app.post("/api/chassis/patrol/start")
 async def chassis_patrol_start(body: ChassisPatrolBody):
+    _tour_guard_active()                  # 协作占着底盘
     if not STATE.chassis_obj:
         raise _err("底盘未连接", 409)
     if PATROL["task"] and not PATROL["task"].done():
@@ -1780,6 +1859,7 @@ async def pose_save(body: PoseSaveBody):
 
 @app.post("/api/pose/goto")
 async def pose_goto(body: PoseGotoBody):
+    _tour_guard_arm()
     if not STATE.robot:
         raise _err("机器人未连接", 409)
     arm_n = _normalize_arm(body.arm)
@@ -1856,6 +1936,7 @@ def cartesian_current(arm: str = Query("armleft")):
 
 @app.post("/api/cartesian/jog")
 async def cartesian_jog(body: CartJogBody):
+    _tour_guard_arm()
     if not STATE.robot:
         raise _err("机器人未连接", 409)
     arm_n = _normalize_arm(body.arm)
@@ -1906,6 +1987,7 @@ async def cartesian_jog(body: CartJogBody):
 
 @app.post("/api/cartesian/rotate")
 async def cartesian_rotate(body: CartRotateBody):
+    _tour_guard_arm()
     arm_n = _normalize_arm(body.arm)
     if body.axis not in ("rx", "ry", "rz"):
         raise _err("axis 必须是 rx/ry/rz")
@@ -1935,6 +2017,7 @@ async def cartesian_rotate(body: CartRotateBody):
 
 @app.post("/api/cartesian/move_to")
 async def cartesian_move_to(body: CartMoveToBody):
+    _tour_guard_arm()
     arm_n = _normalize_arm(body.arm)
     if len(body.pos) != 3 or len(body.rpy) != 3:
         raise _err("pos 和 rpy 必须是 3 元数组")
@@ -1968,6 +2051,7 @@ async def cartesian_move_to(body: CartMoveToBody):
 
 @app.post("/api/gripper")
 async def gripper(body: GripperBody):
+    _tour_guard()
     if not STATE.robot:
         raise _err("机器人未连接", 409)
     side = _normalize_arm(body.side)
@@ -2084,6 +2168,7 @@ def teach_save(body: TeachSaveBody):
 
 @app.post("/api/teach/joint/play")
 async def teach_joint_play(body: TeachPlayBody):
+    _tour_guard_active()
     if not STATE.robot:
         raise _err("机器人未连接", 409)
     arm_n = _normalize_arm(body.arm)
@@ -2110,6 +2195,7 @@ async def teach_cart_play(body: TeachPlayBody):
 
     资源允许的话可全段合并为一次 move_robotarm_traj,简化实现。
     """
+    _tour_guard_active()
     if not STATE.robot:
         raise _err("机器人未连接", 409)
     arm_n = _normalize_arm(body.arm)
@@ -2550,6 +2636,7 @@ def pick_teach_align(body: PickAlignBody):
 @app.post("/api/pick/scan")
 async def pick_scan(body: PickScanBody):
     """扫描(可先回放扫描位): 检测+深度+手眼 → 袋表。"""
+    _tour_guard_active()
     robot = _pick_robot()
     if _FLOW.running:
         raise _err("双臂流水线运行中,请先停流水线", 409)
@@ -2557,6 +2644,17 @@ async def pick_scan(body: PickScanBody):
     try:
         out = await _call(scan_once, robot, _PICK_PROVIDER, cfg,
                           replay=body.replay)
+        if cfg.get("precheck_after_scan", True) and out.get("rows"):
+            # 预检只是附加信息(表内标可达): 它出任何问题都不能让扫描失败
+            try:
+                out["rows"] = await _call(precheck_rows, robot, cfg,
+                                          out["rows"], out["end_pose"])
+                last = pick_store.load_last_scan()   # 标注写回 last_scan,
+                if last and last.get("rows"):        # use_last_scan 也看得到
+                    last["rows"] = out["rows"]
+                    pick_store.save_last_scan(last)
+            except Exception as e:                       # noqa: BLE001
+                out["precheck_error"] = f"{type(e).__name__}: {e}"
     except DepthError as e:
         raise _err(str(e), 503)
     except RobotError as e:
@@ -2569,6 +2667,7 @@ async def pick_scan(body: PickScanBody):
 @app.post("/api/pick/start")
 def pick_start(body: PickStartBody):
     global _PICK_JOB
+    _tour_guard_active()
     robot = _pick_robot()
     if _FLOW.running:
         raise _err("双臂流水线运行中,请先停流水线", 409)
@@ -2603,6 +2702,34 @@ def pick_stop():
         return {"ok": True, "note": "无运行中的任务"}
     _PICK_JOB.abort_event.set()
     return {"ok": True, "note": "已请求软停(在段边界生效);中途硬停用顶部 ⛔"}
+
+
+@app.post("/api/pick/return")
+def pick_return():
+    """独立安全返回: 臂停在袋位/任意中间位时,一段笛卡尔直线回扫描位
+    (与 direct 下探同一条线族的反向;吸取任务自己的返回是原路退回)。
+    复用 _PICK_JOB 槽位 —— status/软停/清扫全部沿用。"""
+    global _PICK_JOB
+    _tour_guard_active()
+    robot = _pick_robot()
+    if _FLOW.running:
+        raise _err("双臂流水线运行中,请先停流水线", 409)
+    with _PICK_LOCK:
+        if _PICK_JOB is not None and not _PICK_JOB._done:
+            raise _err("已有吸取任务在跑(先停止或等完成)", 409)
+        cfg = pick_store.load_config()
+        sp = cfg.get("scan_pose") or {}
+        if not ((sp.get("end_pose") or {}).get("position")
+                and (sp.get("end_pose") or {}).get("orientation")):
+            raise _err("未示教扫描位,无法返回(先『存当前为扫描位』)", 400)
+        try:
+            job = PickJob(robot, _PICK_PROVIDER, cfg, return_only=True)
+        except FileNotFoundError as e:              # 手眼文件缺失,构造即验
+            raise _err(str(e), 500)
+        _PICK_JOB = job
+        threading.Thread(target=job.run, daemon=True,
+                         name="pick-return").start()
+    return {"ok": True, "job_started": True}
 
 
 # ===========================================================================
@@ -2681,6 +2808,7 @@ def _flow_bin(s: str | None) -> str:
 def _flow_guard_moving():
     if _FLOW.running:
         raise _err("流水线运行中,不能示教/试跑(先停流水线)", 409)
+    _tour_guard()      # 协作运行中(含站与站之间): 流水线归协作管,不许手动示教/试跑
 
 
 @app.get("/api/flow/config")
@@ -2717,6 +2845,7 @@ class FlowNameBody(BaseModel):
 @app.post("/api/flow/flows/active")
 def flow_flows_switch(body: FlowNameBody):
     _flow_guard_moving()               # 运行中不换方案(引擎按方案缓存)
+    _tour_guard_active()               # 协作期间所有站点跑同一套方案,不换
     try:
         flow_store.set_active_flow(body.name)
     except ValueError as e:
@@ -2729,6 +2858,7 @@ def flow_flows_create(body: FlowNameBody):
     """新建方案:默认克隆当前(改完互不影响);copy_from="" 为空白骨架。
     建好自动切换到新方案。"""
     _flow_guard_moving()
+    _tour_guard_active()
     try:
         src = body.copy_from if body.copy_from is not None \
             else flow_store.active_flow()
@@ -2742,6 +2872,7 @@ def flow_flows_create(body: FlowNameBody):
 @app.post("/api/flow/flows/delete")
 def flow_flows_delete(body: FlowNameBody):
     _flow_guard_moving()
+    _tour_guard_active()
     try:
         flow_store.delete_flow(body.name)
     except ValueError as e:
@@ -2752,6 +2883,7 @@ def flow_flows_delete(body: FlowNameBody):
 
 @app.post("/api/flow/config")
 def flow_config_set(body: dict):
+    _tour_guard()       # 协作运行中不改方案参数(站与站之间改 SIM/开关有风险;要调先 ⏸)
     try:
         cfg = flow_store.update_config(body or {})
     except ValueError as e:
@@ -2993,6 +3125,7 @@ def flow_action_title(body: FlowTitleBody):
 def flow_action_play(body: FlowArmActionBody):
     """单动作试跑(回放该动作全部路点,含真空触发)。"""
     global _TEST_PLAY
+    _tour_guard_active()
     robot = _pick_robot()
     _flow_guard_moving()
     with _TEST_PLAY_LOCK:
@@ -3115,6 +3248,7 @@ async def flow_align_test(body: FlowAlignBody):
 async def flow_align_goto(body: FlowAlignBody):
     """回到记录参考时的观察位(**动臂**,关节回放),稳定后测 Δ 不修正。"""
     _flow_guard_moving()
+    _tour_guard_active()
     th = _TEST_PLAY.get("thread")
     if th is not None and th.is_alive():
         raise _err("试跑执行中,先停止", 409)
@@ -3140,6 +3274,7 @@ async def flow_align_fix(body: FlowAlignBody):
 
     单步验证 PBVS 用:与流水线同一条代码路径,修完停在修正后的位置。"""
     _flow_guard_moving()
+    _tour_guard_active()
     th = _TEST_PLAY.get("thread")
     if th is not None and th.is_alive():
         raise _err("试跑执行中,先停止", 409)
@@ -3164,6 +3299,7 @@ async def flow_start(body: FlowStartBody):
     # 裁剪机构测试(2026-11-25): 机械臂全程不动作,不需要连机器人、也不碰
     # 相机(不去抢物料检测页的深度租约) —— 只有升降/推杆按流水线真实时序动
     cut_test = body.arms == "cutter"
+    _tour_guard_active()         # 协作期间流水线归协作管(运行/暂停都不许手动起)
     robot = None if cut_test else _pick_robot()
     if _PICK_JOB is not None and not _PICK_JOB._done:
         raise _err("一步到位任务运行中,先停止再启动流水线", 409)
@@ -3185,6 +3321,10 @@ async def flow_start(body: FlowStartBody):
 
 @app.post("/api/flow/stop")
 async def flow_stop():
+    if _TOUR.running:
+        # 协作运行中: 流水线页的 ⏹ = 暂停整个协作(软停流水线由运行线程做,
+        # 并等它真正停下);否则手停后协作会停在流水线步等你决定
+        return _TOUR.pause("流水线页⏹")
     return await _call(_FLOW.stop)
 
 
@@ -3239,6 +3379,343 @@ def _flow_running() -> bool:
         return bool(_FLOW.status().get("running"))
     except Exception:                                       # noqa: BLE001
         return False
+
+
+# ===========================================================================
+# 底盘流水线协作(2026-12-01)
+# 底盘到站 → 双臂到位姿态 → 流水线 → 双臂离开姿态 → 下一站
+# 编排器在 tour.py(单守护线程),配置/姿态/路线在 tour_store.py;这里只做
+# 路由、前置检查、依赖组装(互锁函数见「工具」段的 _tour_guard*)。
+# 文档: doc/底盘流水线协作_使用与排障_2026-12-01.md
+# ===========================================================================
+class TourStartBody(BaseModel):
+    nav_mode: Optional[int] = None          # 本次导航模式覆盖(页面设置存在浏览器)
+    speed_ratio: Optional[float] = None     # 本次速度比例覆盖
+
+
+class TourResumeBody(BaseModel):
+    action: str                             # tour.ACTIONS 之一
+
+
+class TourPoseBody(BaseModel):
+    which: str                              # arrive 到位姿态 / leave 离开姿态
+    arm: str                                # armleft / armright
+
+
+def _tour_start_flow(rounds: int) -> dict:
+    """协作运行线程里启动流水线 —— 与 /api/flow/start 同三步(一步到位任务检查
+    → 交棒左相机深度租约 → _FLOW.start 双臂整线)。这里不能抛 HTTPException
+    (不在请求上下文),失败抛普通异常,由协作线程转成"流水线启动失败"暂停。"""
+    if _PICK_JOB is not None and not _PICK_JOB._done:
+        raise RuntimeError("一步到位任务运行中,先停止再启动流水线")
+    if STATE.robot is None:
+        raise RuntimeError("机器人未连接")
+    _PICK_PROVIDER.shutdown()
+    return _FLOW.start(STATE.robot, step_mode=False, only=None,
+                       rounds=int(rounds))
+
+
+def _tour_cancel_chassis():
+    ch = STATE.chassis_obj
+    if ch is not None:
+        try:
+            ch.cancel_action()
+        except SlamtecError:
+            pass
+
+
+def _tour_lift_check():
+    """离开前查升降是否在最高点: 仅裁剪方案且非 SIM 时返回检查函数,否则 None。
+    每次新建 CutterFlow、查完即关 —— _FLOW.cutter 在流水线结束后已 close,不能用。"""
+    cc = flow_store.load_config().get("cutter") or {}
+    if not (cc.get("enabled") and not cc.get("sim")):
+        return None
+
+    def _check() -> bool:
+        cf = cutter_client.CutterFlow(cc)
+        try:
+            return bool(((cf.status() or {}).get("lift") or {}).get("at_top"))
+        finally:
+            cf.close()
+    return _check
+
+
+def _tour_deps() -> TourDeps:
+    return TourDeps(robot=STATE.robot, ch=STATE.chassis_obj, flow=_FLOW,
+                    start_flow=_tour_start_flow, flow_stop=_FLOW.stop,
+                    active_flow=flow_store.active_flow,
+                    cancel_chassis=_tour_cancel_chassis,
+                    lift_check=_tour_lift_check())
+
+
+def _tour_precheck(cfg: dict) -> dict:
+    """启动前置检查(会碰机器人/底盘/流水线配置,须在线程里跑)。
+    缺任一项 missing 拒绝启动;warnings 只提示。不抛 HTTPException。"""
+    missing: list = []
+    warnings: list = []
+    rd = tour_store.readiness(cfg)
+    missing += rd["missing"]
+    warnings += rd["warnings"]
+    if STATE.robot is None:
+        missing.append("机器人未连接")
+    if STATE.chassis_obj is None:
+        missing.append("底盘未连接(到 🚗底盘页点连接,或点本页「连接底盘」)")
+    fcfg = flow_store.load_config()
+    if not missing:
+        frd = flow_store.readiness(fcfg)         # 裁剪方案会实时探测 Jetson
+        missing += [f"流水线前置: {m}" for m in (frd.get("missing") or [])]
+        warnings += [f"流水线: {w}" for w in (frd.get("warnings") or [])]
+        if _FLOW.running:
+            missing.append("流水线正在运行,先停止")
+        if _PICK_JOB is not None and not _PICK_JOB._done:
+            missing.append("一步到位任务运行中,先停止")
+        th = _TEST_PLAY.get("thread")
+        if th is not None and th.is_alive():
+            missing.append("单动作试跑正在进行,先停止")
+        if PATROL["task"] and not PATROL["task"].done():
+            missing.append("巡逻队列正在运行,先停止")
+        cur = None
+        try:
+            cur = STATE.chassis_obj.get_current_action()
+        except SlamtecError as e:
+            missing.append(f"底盘无响应: {e}")
+        if cur:
+            missing.append("底盘有动作正在进行,先取消")
+        for arm in tour.ARMS:
+            try:
+                q = tour.read_joints(STATE.robot, arm)
+            except Exception as e:                                # noqa: BLE001
+                missing.append(f"{tour.ARM_CN[arm]}关节反馈读取失败: {e}")
+                continue
+            if max(abs(v) for v in q) < 0.5:
+                missing.append(f"{tour.ARM_CN[arm]}关节反馈接近全 0"
+                               "(驱动器无电或急停?)")
+    cutter = fcfg.get("cutter") or {}
+    if cutter.get("enabled") and cutter.get("sim"):
+        warnings.append("激活方案开着裁剪机构 SIM: 升降/推杆只占位不动"
+                        "(行驶前不查升降回顶)")
+    if ((fcfg.get("arms") or {}).get("armleft") or {}).get("skip_pick"):
+        warnings.append("激活方案开着「左臂跳过视觉吸取」")
+    for arm in tour.ARMS:
+        spd = speed_store.get_speed(arm)
+        if spd < 30:
+            warnings.append(f"{tour.ARM_CN[arm]}全局速度 {spd}%"
+                            "(<30% 时大行程易到位超时)")
+    return {"ok": not missing, "missing": missing, "warnings": warnings}
+
+
+@app.get("/api/tour/status")
+def tour_status():
+    out = _TOUR.status()
+    out["conn"] = {"robot": STATE.robot is not None,
+                   "chassis": STATE.chassis_obj is not None}
+    return out
+
+
+@app.get("/api/tour/config")
+def tour_config_get():
+    cfg = tour_store.load_config()
+    return {"config": cfg, "readiness": tour_store.readiness(cfg),
+            "flows": {"active": flow_store.active_flow(),
+                      "list": flow_store.list_flows()}}
+
+
+@app.post("/api/tour/config")
+def tour_config_set(body: dict):
+    _tour_guard_active()        # 运行/暂停中配置锁定(运行线程用的是启动时快照)
+    try:
+        cfg = tour_store.update_config(body or {})
+    except ValueError as e:
+        raise _err(str(e), 400)
+    return {"ok": True, "config": cfg, "readiness": tour_store.readiness(cfg)}
+
+
+@app.get("/api/tour/readiness")
+async def tour_readiness():
+    """启动前体检: 协作静态项 + 在线项(连接/空闲/关节反馈) + 流水线方案前置。"""
+    cfg = tour_store.load_config()
+    pre = await _call(_tour_precheck, cfg)
+    fcfg = flow_store.load_config()
+    return {"tour": pre,
+            "flow": {"active": flow_store.active_flow(),
+                     "list": flow_store.list_flows(),
+                     "readiness": flow_store.readiness(fcfg)},
+            "conn": {"robot": STATE.robot is not None,
+                     "chassis": STATE.chassis_obj is not None}}
+
+
+@app.post("/api/tour/pose/record")
+async def tour_pose_record(body: TourPoseBody):
+    """把某臂当前关节位记为到位/离开姿态。"""
+    _tour_guard_active()
+    if not STATE.robot:
+        raise _err("机器人未连接", 409)
+    try:
+        which, arm = tour_store.which_arm(body.which, body.arm)
+    except ValueError as e:
+        raise _err(str(e), 400)
+    try:
+        q = await _call(tour.read_joints, STATE.robot, arm)
+        poses_now = await _call(STATE.robot.get_end_poses)
+        ep = poses_now.get(arm) if isinstance(poses_now, dict) else None
+    except (TourError, RobotError) as e:
+        raise _err(str(e), 502)
+    if max(abs(v) for v in q) < 0.5:
+        raise _err("关节反馈接近全 0(驱动器无电或急停?),不记录")
+    poses = tour_store.set_pose(which, arm, tour_store.make_pose(q, ep))
+    return {"ok": True, "which": which, "arm": arm,
+            "pose": poses[which][arm], "poses": poses}
+
+
+@app.post("/api/tour/pose/play")
+async def tour_pose_play(body: TourPoseBody):
+    """单臂试走到某个姿态(调试用,不启动协作;顶栏速度)。"""
+    _tour_guard()
+    if _FLOW.running:
+        raise _err("流水线运行中,先停止", 409)
+    if _PICK_JOB is not None and not _PICK_JOB._done:
+        raise _err("一步到位任务运行中,先停止", 409)
+    th = _TEST_PLAY.get("thread")
+    if th is not None and th.is_alive():
+        raise _err("单动作试跑正在进行,先停止", 409)
+    if not STATE.robot:
+        raise _err("机器人未连接", 409)
+    try:
+        which, arm = tour_store.which_arm(body.which, body.arm)
+    except ValueError as e:
+        raise _err(str(e), 400)
+    cfg = tour_store.load_config()
+    pose = tour_store.get_pose(cfg, which, arm)
+    if not tour_store.pose_ok(pose):
+        raise _err(f"未记录{tour_store.WHICH_CN[which]}·{tour_store.ARM_CN[arm]}")
+    s = cfg["settings"]
+    try:
+        r = await _call(tour.move_arm_to, STATE.robot, arm, pose["joints_deg"],
+                        tol_deg=float(s["pose_tol_deg"]),
+                        timeout_s=float(s["pose_timeout_s"]),
+                        speed=_speed_of(arm))
+    except (TourError, RobotError) as e:
+        raise _err(str(e), 502)
+    return {"ok": True, "which": which, "arm": arm, **r}
+
+
+@app.post("/api/tour/pose/clear")
+def tour_pose_clear(body: TourPoseBody):
+    _tour_guard_active()
+    try:
+        which, arm = tour_store.which_arm(body.which, body.arm)
+        poses = tour_store.set_pose(which, arm, None)
+    except ValueError as e:
+        raise _err(str(e), 400)
+    return {"ok": True, "poses": poses}
+
+
+@app.post("/api/tour/start")
+async def tour_start(body: TourStartBody):
+    if _TOUR.active:
+        raise _err("协作已在进行(运行/暂停),先 ■终止", 409)
+    cfg = tour_store.load_config()
+    settings = dict(cfg["settings"])
+    try:        # 页面上的沿轨模式/速度比例存在浏览器,启动时随请求带上来
+        if body.nav_mode is not None:
+            settings = tour_store.clean_settings(
+                {"nav_mode": body.nav_mode}, base=settings)
+        if body.speed_ratio is not None:
+            settings = tour_store.clean_settings(
+                {"speed_ratio": body.speed_ratio}, base=settings)
+    except ValueError as e:
+        raise _err(str(e), 400)
+    pre = await _call(_tour_precheck, cfg)
+    if not pre["ok"]:
+        raise _err("前置检查未通过: " + "; ".join(pre["missing"]))
+    warnings = list(pre["warnings"])
+    stations = json.loads(json.dumps(cfg["stations"]))        # 深拷贝
+    try:        # 星标坐标按底盘最新数据刷新(RoboStudio 里拖动过也不怕)
+        stations, notes = tour_store.refresh_poi_coords(
+            stations, await _call(STATE.chassis_obj.get_pois))
+        warnings += notes
+    except SlamtecError as e:
+        warnings.append(f"星标列表读取失败({e}),沿用保存的坐标")
+    try:
+        return _TOUR.start(stations, settings, _tour_deps(), cfg["poses"],
+                           warnings)
+    except ValueError as e:
+        raise _err(str(e), 409)
+
+
+@app.post("/api/tour/pause")
+def tour_pause():
+    """⏸ 停下(可继续): 行驶中取消导航;流水线中软停并等它真正停下;
+    摆姿态中等本段走完。之后在暂停点上选恢复动作。"""
+    return _TOUR.pause("人工暂停")
+
+
+@app.post("/api/tour/terminate")
+def tour_terminate():
+    """■ 终止协作: 臂停在原位,交人工。"""
+    return _TOUR.terminate("人工终止")
+
+
+@app.post("/api/tour/resume")
+def tour_resume(body: TourResumeBody):
+    try:
+        return _TOUR.resume(body.action)
+    except ValueError as e:
+        state = _TOUR.status().get("state")
+        raise _err(str(e), 400 if state == "paused" else 409)
+
+
+@app.get("/api/tour/logs")
+def tour_logs():
+    files = []
+    if TOUR_LOG_DIR.exists():
+        for f in sorted(TOUR_LOG_DIR.glob("tour_*.csv"), reverse=True):
+            files.append({"name": f.name,
+                          "size": f.stat().st_size,
+                          "mtime": time.strftime(
+                              "%m-%d %H:%M",
+                              time.localtime(f.stat().st_mtime))})
+    return {"files": files}
+
+
+@app.get("/api/tour/logs/download")
+def tour_log_download(file: str):
+    name = Path(file).name
+    if (name != file or not name.startswith("tour_")
+            or not name.endswith(".csv")):
+        raise _err("文件名不合法", 400)
+    p = TOUR_LOG_DIR / name
+    if not p.exists():
+        raise _err("日志不存在", 404)
+    return FileResponse(p, media_type="text/csv; charset=utf-8",
+                        filename=name)
+
+
+@app.get("/api/tour/logs/export_all")
+def tour_logs_export_all():
+    """全部协作日志合并导出 CSV(首列=来源文件,Excel 直开)。"""
+    from io import StringIO
+    merged = []
+    for f in sorted(TOUR_LOG_DIR.glob("tour_*.csv")):
+        try:
+            with f.open("r", encoding="utf-8-sig", newline="") as fh:
+                rd = csv.reader(fh)
+                header = None
+                for row in rd:
+                    if header is None:
+                        header = row          # 跳过各文件自己的表头
+                        continue
+                    merged.append([f.name] + row)
+        except OSError:
+            continue
+    buf = StringIO()
+    w = csv.writer(buf)
+    w.writerow(["文件"] + tour.CSV_COLS)
+    w.writerows(merged)
+    return Response(content="\ufeff" + buf.getvalue(),
+                    media_type="text/csv; charset=utf-8",
+                    headers={"Content-Disposition":
+                             'attachment; filename="tour_all.csv"'})
 
 
 # ===========================================================================

@@ -50,6 +50,23 @@
     一套示教一次找回。单站独立漂移不适用(用默认 verify 逐站修);
     左臂扫描吸取(scan_and_pick)自带视觉,不参与平移。
 
+  - 启动误差跨臂共享(gate.share_startup,2026-12-01;仅裁剪方案的双臂
+    整线): 右臂启动PBVS 定标出的刚体运动(Δ [+ 码转])按两臂基座系的
+    固定关系换算到左臂基座系(URDF: 两臂 link0 同挂 waist_link,绕 X 差
+    180° → x 同号、y/z 取反,见 _R2L_R),左臂首轮 A1 之前先等右臂量完
+    再沿用 —— 左臂全部路点按同一物理位移重解(重解/FK 复核/失败停线与
+    自测同一套),自身闸门按"启动PBVS已定标"跳过。右臂未定标(停用/无
+    参考/Δ 在死区内)或没在跑(单臂测试)时左臂什么都不动,按自身 PBVS
+    配置处理。按方案独立保存,默认关。
+
+  - 左臂跳过视觉吸取(arms.armleft.skip_pick,2026-12-01;按方案保存,默认
+    关): 裁剪/经典左臂循环里 A1 到位后不检测、不吸取,直接去 A2 —— 只测
+    PBVS/放料位用。A2 处的"放料"只是断真空指令,令牌/机构时序不变。
+    吸取的起止位没了,A1→A2 的关节回放改从 A1 位出发(12-01 FK 核算流水线4
+    的点位: A1 在 A2 正上方,这是一次 ~24cm 的竖直下降(基座系 y
+    +74→−168mm;y 才是上下高度轴),前后/左右偏差 ≤17/9mm)。开关关着=
+    原调用不变。
+
   - 裁剪机构方案(cfg.cutter.enabled,2026-11-11 流水线3): 中间件换成
     Jetson 裁剪机构(推杆+升降台,ws_control.py,cutter_client.py)。
     左臂每轮两吸两放两推: A1吸取位到位→自动视觉吸①→A2放料正上方
@@ -162,6 +179,101 @@ def _rot_angle_axis(R):
     axis = np.zeros(3)
     axis[int(np.argmax(np.diag(R)))] = 1.0
     return ang, axis
+
+
+def _yaw_base_ok(R) -> bool:
+    """θ基座(measure_marker_base 的 yaw_base_deg = atan2(R[1,0],R[0,0]),
+    即码 x 轴绕**基座 Z 轴**的方位角)是否有意义。
+
+    ⚠ 臂基座系的轴(URDF y2_p_dt_710vg,12-01 核实): **y 才是上下高度轴**
+    (左臂 +y 向上、右臂 +y 向下),z 是横向轴(左臂朝左、右臂朝右),x 是
+    前后轴;两臂相机都从正上方看**平放**的码(光轴≈基座 ±y)。本文件更早
+    注释里的"竖直面码/工具轴≈基座+Y 水平"叫错了,别被带偏。
+    平放的码其 x 轴落在基座 x/z 平面里;当 x 轴≈基座 Z 轴(现场两块码都
+    如此: 右臂 [0.02,-0.04,0.999])时 R[1,0]/R[0,0] 都≈0,atan2 的读数
+    纯属噪声 —— 12-01 实测同一块没动的码,各次读到 +153.7°/+138.9°/
+    +115°/+73°…。这种读数不能显示成"θ基座=…",更不能拿来分型("码真被
+    转了")。判据: 码 x 轴在基座 x/y 平面上的投影长度 ≥0.5。R 缺失/形状
+    不对按"可用"处理,不影响老流程。"""
+    try:
+        R = np.asarray(R, float)
+        return math.hypot(R[1, 0], R[0, 0]) >= 0.5
+    except Exception:                                    # noqa: BLE001
+        return True
+
+
+def _restrict_rot_axis(dR, ax_only: str):
+    """把实测码姿态变化 dR 收成"只绕基座某轴"的旋转(gate.rot_axis,
+    2026-12-01)。ax_only="x"|"y"|"z": 取旋转向量 ω=角度×单位轴 在该轴上
+    的分量,其余轴丢弃;其余取值(含 "any")原样返回。返回 (dR, 角度°, 单位轴)。
+
+    依据(臂基座系 y 是上下高度轴,见 _yaw_base_ok): 绕基座 Y 转 = 码在
+    水平面内转了多少 = 整机停歪的朝向(=画面角,画面里看得最稳);绕 X/Z
+    的分量是码平面的倾斜,小码远距时全是噪声(好几度)。调用方先收轴再判
+    超上限 —— 被丢弃轴上的噪声读数既不传播也不该致停线。"""
+    if dR is None:
+        return None, None, None
+    ang, axis = _rot_angle_axis(dR)
+    ax_only = str(ax_only or "any").lower()
+    if ax_only not in ("x", "y", "z"):
+        return dR, ang, axis
+    i = "xyz".index(ax_only)
+    w_i = float(ang * axis[i])
+    rpy = [0.0, 0.0, 0.0]
+    rpy[i] = w_i
+    unit = np.zeros(3)
+    unit[i] = 1.0 if w_i >= 0 else -1.0
+    return rpy_deg_to_R(*rpy), abs(w_i), unit
+
+
+# ===========================================================================
+# 两臂基座系的固定关系(2026-12-01,启动误差跨臂共享用)
+# ===========================================================================
+# 权威来源 = URDF y2_p_dt_710vg_description: left/right_tl_robot_link0 都以
+# fixed 关节挂在同一个 waist_link 上,相对位姿恒定(不随升降/俯仰变):
+#   left  xyz=[0.015073, +0.015, 0.315]  rpy=[+90°, 0, 180°]
+#   right xyz=[0.015073, -0.015, 0.315]  rpy=[-90°, 0, -180°]
+# 两系相差绕 X 轴 180°:
+#   向量  v_L = _R2L_R @ v_R              (x 同号,y/z 取反)
+#   点    p_L = _R2L_ORG + _R2L_R @ p_R   (右基座原点在左系 = z 低 30mm)
+# (URDF 右臂 rpy 只存了 4 位小数,与严格值差 <1e-5 rad,60mm Δ 上 <0.001mm。)
+# 可直接用于网页"基座系"里的量(Δ / 参考码位置 / ΔR): 12-01 实测 :8000
+# 上报位姿与 DT 模型 FK 逐点一致(两臂路点/参考/观察位 30+ 点,≤0.02mm、
+# ≤0.01°),即上报系就是 URDF 的 *_tl_robot_link0 系;两臂参考码法线经本
+# 变换换算后同向(点积 0.999)、位置同落左臂 -Y 侧的共同工作区 —— 不取反
+# 则两者相反,故右臂 Δ 绝不能原样照搬给左臂。
+_R2L_R = np.diag([1.0, -1.0, -1.0])
+_R2L_ORG = np.array([0.0, 0.0, -0.03])
+
+
+def _right_motion_to_left(ap: dict) -> dict:
+    """右臂启动定标"实际应用的刚体运动"(右基座系)→ 左基座系。
+
+    ap = ArmLoop._startup_applied: off=平移 Δ;dR/dtheta/daxis=码转
+    (dR=None 即无旋转);pivot=参考码位置(旋转中心)。同一物理运动在两系
+    间是相似变换: 平移与转轴按向量换算,旋转矩阵共轭 ΔR_L=R·ΔR_R·Rᵀ
+    (角度不变),转动中心按点换算。与 _rigid_pose 的"绕 pivot 转 + off
+    平移"复合是精确的 —— 对任意右系点 p,左系点 q=ORG+R·p 满足
+      ORG + R·(pivot_R + dR_R·(p − pivot_R) + off_R)
+        = pivot_L + dR_L·(q − pivot_L) + off_L
+    所以左臂路点得到的恰是同一刚体位移。"""
+    R = _R2L_R
+    dR = ap.get("dR")
+    rot = dR is not None
+    return {
+        "off": R @ np.asarray(ap["off"], float),
+        "dR": (R @ np.asarray(dR, float) @ R.T) if rot else None,
+        "dtheta": ((float(ap["dtheta"])
+                    if ap.get("dtheta") is not None else None)
+                   if rot else None),
+        "daxis": ((R @ np.asarray(ap["daxis"], float))
+                  if rot and ap.get("daxis") is not None else None),
+        "pivot": (None if ap.get("pivot") is None else
+                  _R2L_ORG + R @ np.asarray(ap["pivot"], float)),
+        "src": str(ap.get("src") or ""),
+        # 右臂原值(mm),只给日志/提示核对换算用,不参与重解
+        "src_off_mm": [round(float(v) * 1000.0, 2) for v in ap["off"]],
+    }
 
 
 def _roll_tool_quat(quat, deg):
@@ -355,6 +467,13 @@ class ArmLoop:
         self._startup_meas_daxis: np.ndarray | None = None
         self._startup_rot_warned = False
         self._startup_meas_marker: np.ndarray | None = None
+        # 定标成功后"实际应用的刚体运动"(off/dR/dtheta/daxis/pivot/src,均
+        # 本臂基座系);None=本次没定标。跨臂共享时给对臂沿用
+        # (_adopt_shared_startup / _right_motion_to_left,2026-12-01)
+        self._startup_applied: dict | None = None
+        # 本臂启动PBVS 尝试收尾(定标成功/停用/无参考/失败都算)即置位 ——
+        # 裁剪方案里另一臂等它决定沿不沿用(gate.share_startup)
+        self.startup_done = threading.Event()
         # 本轮循环的日志累积(循环起点重置,_mark_cycle 汇总落盘)
         self._cycle_phases: list[list] = []        # [[phase, 耗时s], ...]
         self._cycle_actions: list[dict] = []
@@ -880,6 +999,17 @@ class ArmLoop:
         # 老参考没存角度 → 只修平移,不炸
         tol_yaw = float(gate.get("tol_yaw_deg", 1.0))
         max_dyaw = float(gate.get("max_corr_deg", 10.0))
+        # gate.ignore_y(2026-12-01,仅 startup 模式): 启动定标只认基座系 x/z
+        # 的位移,y 一律当 0 —— 两个理由: ①臂基座系里 y 是上下高度轴(左臂
+        # +y 向上、右臂 +y 向下),x/z 是水平面内的前后/左右;整机停靠误差
+        # 在水平面内,高度不变(用户现场判断);②两臂相机都从正上方看平放
+        # 的码,光轴≈基座 y —— y 就是"码到相机的距离",而深度是拿码在画面
+        # 里的**大小**反推的: 37mm 的码在 0.4m 外只有 ~45px,大小差 1px
+        # 深度就差 ~8mm。12-01 实测: 水平面内 x/z 稳定在零点几 mm,y 却在
+        # 两次测量之间整体跳 ±4mm(同一批 9 帧内很稳) —— 闸门追着它修
+        # 3~5 步不收敛(8~13s,水平面内其实一步就到了),定标 Δy 也带着这个
+        # 噪声。关着=原行为(三轴都判都修)。
+        ign_y = gate["mode"] == "startup" and bool(gate.get("ignore_y"))
         self._gate_offset = None                 # 每次闸门重置,成功才留 Δ锚
         slot = self.runner.cfg["arms"][self.arm].get(which) or {}
         where = where or ("中间件" if which == "align" else "料仓")
@@ -905,6 +1035,18 @@ class ArmLoop:
         self.say(f"闸门[{where}]: 参考 Δ0 = "
                  f"{np.round(ref['p_base'], 3).tolist()}m"
                  + (f"(录于 {ref['created']})" if ref.get("created") else ""))
+        if gate["mode"] == "startup" and not gate.get("rot_propagate", True):
+            self.say(f"闸门[{where}]: 启动定标只按实测平移量,不传播码旋转"
+                     "(『定标连带码旋转』未勾选;码姿态读数照测照记,不下发)")
+        elif gate["mode"] == "startup" and \
+                str(gate.get("rot_axis") or "any").lower() in ("x", "y", "z"):
+            self.say(f"闸门[{where}]: 启动定标的码旋转只保留绕基座 "
+                     f"{str(gate['rot_axis']).upper()} 的分量"
+                     "(『传播旋转轴』;其余轴的读数不传播、也不致停线)")
+        if ign_y:
+            self.say(f"闸门[{where}]: 启动定标忽略 y 位移(『忽略 y』已勾选): "
+                     "只测只修 x/z —— y 是上下高度轴,也是相机光轴方向"
+                     "(从正上方看平放的码),小码远距时最不准")
         T_x = flow_store.load_handeye_T(self.arm)    # 缺文件抛 FileNotFoundError
         sess = self.runner.cameras.get(
             self.runner.cfg["arms"][self.arm]["cam_role"])
@@ -995,6 +1137,13 @@ class ArmLoop:
                                  if dR_pass is not None else None),
                     "drot_axis": (np.round(_rot_angle_axis(dR_pass)[1], 2)
                                   .tolist() if dR_pass is not None else None),
+                    # 实际锁存、会传播的旋转(rot_axis 限定/rot_propagate 关
+                    # 时与上面的原始读数不同;None=本次不传播旋转)
+                    "drot_used_deg": (round(_rot_angle_axis(
+                        self._startup_meas_dR)[0], 2)
+                        if gate["mode"] == "startup"
+                        and self._startup_meas_dR is not None else None),
+                    "ignored_y_mm": (round(d_y_raw, 1) if ign_y else None),
                     "resid_xy_mm": round(cxy, 1), "resid_z_mm": round(cz, 1),
                     "reanchor_mm": ren,
                     "duration_s": round(time.monotonic() - m0, 3)}
@@ -1005,6 +1154,7 @@ class ArmLoop:
 
         d0 = None
         crit = "基座Δ"
+        yb_ok = True                             # 最近一次测量的 θ基座 是否可判读
         for step in range(int(gate["iterations"]) + 1):
             self.check_abort()
             # 与『回观察位并测』一致: 运动收敛后先等稳定再测(闸门原本漏了
@@ -1015,14 +1165,21 @@ class ArmLoop:
                                     T_from(ep["position"], ep["orientation"]),
                                     T_x, frames=int(gate["frames"]))
             d = np.array(m["p_base"]) - np.array(ref["p_base"])
+            d_y_raw = float(d[1]) * 1000.0        # 实测 y(mm);忽略时只留作记录
+            if ign_y:
+                d = np.array([d[0], 0.0, d[2]])    # Δx/Δz 原样,y 当 0
             # 画面角差 = 到位姿态差 + 工件真实转角的合成(相机系);
             # 基座系码角差 = 只有工件真实转角(与臂怎么到位无关)
             dyaw_cam = (_wrap180(float(m["yaw_cam_deg"]) - float(ref_yaw_cam))
                         if rot_ok and m.get("yaw_cam_deg") is not None
                         else None)
+            # θ基座: 码 x 轴≈基座 Z 轴时 yaw 投影病态(两个分量都≈0),读数是噪声 →
+            # 置 None: 不显示、不进事件、不参与失败分型(见 _yaw_base_ok)
+            yb_ok = _yaw_base_ok(m.get("R_marker_base"))
             dyaw_base = (_wrap180(float(m["yaw_base_deg"])
                                   - float(ref_yaw_base))
-                         if rot_ok and m.get("yaw_base_deg") is not None
+                         if rot_ok and yb_ok
+                         and m.get("yaw_base_deg") is not None
                          else None)
             # 码/工装真实姿态变化(完整旋转,任意轴;与臂怎么到位无关)。
             # 基座 yaw 投影对竖直面码病态(假读数可达几十度,11-18 15:52
@@ -1046,10 +1203,24 @@ class ArmLoop:
                 # 基座 yaw 绕竖直轴转 → 轴错+yaw 投影病态假读数几十度)。
                 # 旋转中心 = 参考码位置(不是当前实测位!): 绕参考点转
                 # 再叠加实测位移 d,对一般刚体运动是精确分解
-                if (m.get("R_marker_base") is not None
+                if not gate.get("rot_propagate", True):
+                    # gate.rot_propagate=false(2026-12-01): 不传播码旋转,也
+                    # 不因码姿态读数拒停。小码远距时码的倾斜姿态根本测不准
+                    # (同一块没动的码 16 次读数在 0~3.7° 随机跳、转轴乱换、
+                    # 离群到 22°): 噪声被当成真转角会(a)把全臂路点姿态转
+                    # 掉几度 (b)远点被甩出可达范围致重解失败 (c)超上限时
+                    # 误报"码被撞歪"停线。整机真带角度挪动的场景再打开。
+                    self._startup_meas_dR = None
+                    self._startup_meas_dtheta = None
+                    self._startup_meas_daxis = None
+                elif (m.get("R_marker_base") is not None
                         and ref.get("R_marker_base")):
                     dR = dR_pass
                     dR_ang, dR_axis = _rot_angle_axis(dR)
+                    # gate.rot_axis: 只留绕指定基座轴的分量(x/y/z),其余轴
+                    # 丢弃 —— 不传播、也不进下面的超上限判停(见函数说明)
+                    dR, dR_ang, dR_axis = _restrict_rot_axis(
+                        dR_pass, str(gate.get("rot_axis") or "any"))
                     if dR_ang > max_dyaw:
                         # 巨大假读数/码真被撞歪,一律拒绝传播(分型提示),
                         # 绝不带几十度的"修正"去重解全臂路点
@@ -1080,11 +1251,16 @@ class ArmLoop:
             dz = float(abs(d[2])) * 1000
             key_ok = m["key"] == ref.get("key")
             fu = int(m.get("frames_used") or 0)
-            self.say(f"测量{step}: Δxy={dxy:.1f}mm Δz={dz:.1f}mm "
-                     f"z_cam={m['z_cam_mm']:.0f}mm 帧{fu}/{gate['frames']}"
+            self.say(f"测量{step}: "
+                     + (f"Δx={dxy:.1f}mm Δz={dz:.1f}mm"
+                        f"(实测 y {d_y_raw:+.1f}mm 已忽略) "
+                        if ign_y else f"Δxy={dxy:.1f}mm Δz={dz:.1f}mm ")
+                     + f"z_cam={m['z_cam_mm']:.0f}mm 帧{fu}/{gate['frames']}"
                      f" key={m['key']}"
                      + (f" Δθ画面={dyaw_cam:+.1f}°"
-                        f"/θ基座={dyaw_base:+.1f}°"
+                        + (f"/θ基座={dyaw_base:+.1f}°"
+                           if dyaw_base is not None
+                           else "/θ基座不适用(码x轴≈基座Z轴,读数无意义)")
                         if dyaw_cam is not None else "")
                      + (" ⚠角度超容差" if dyaw_cam is not None
                         and abs(dyaw_cam) > tol_yaw else "")
@@ -1097,6 +1273,8 @@ class ArmLoop:
                               else None),
                 dyaw_base_deg=(round(dyaw_base, 2) if dyaw_base is not None
                                else None),
+                yaw_base_ok=bool(yb_ok),
+                dy_ignored_mm=(round(d_y_raw, 1) if ign_y else None),
                 z_cam_mm=m["z_cam_mm"], key=m["key"],
                 frames_used=m.get("frames_used"),
                 spread_mm=m.get("spread_mm"))
@@ -1125,9 +1303,12 @@ class ArmLoop:
                         T_from(ep["position"], ep["orientation"]),
                         T_x, frames=int(gate["frames"]))
                     d2 = np.array(m2["p_base"]) - np.array(ref["p_base"])
+                    if ign_y:
+                        d2 = np.array([d2[0], 0.0, d2[2]])
                     dxy2 = float(np.hypot(d2[0], d2[1])) * 1000
                     dz2 = float(abs(d2[2])) * 1000
-                    self.say(f"复测0: Δxy={dxy2:.1f}mm Δz={dz2:.1f}mm "
+                    self.say(f"复测0: {'Δx' if ign_y else 'Δxy'}={dxy2:.1f}mm "
+                             f"Δz={dz2:.1f}mm "
                              f"帧{int(m2.get('frames_used') or 0)}/"
                              f"{gate['frames']}")
                     self.runner.runlog.event(
@@ -1147,13 +1328,25 @@ class ArmLoop:
             elif ref_pc is not None:
                 # 修正后: 相机系相对参考录制的视差(对齐到位→≈0)
                 r = np.array(m["p_cam"]) - ref_pc
-                cxy = float(np.hypot(r[0], r[1])) * 1000
-                cz = float(abs(r[2])) * 1000
-                crit = "视差"
-                ok = cxy <= gate["tol_xy_mm"] and cz <= gate["tol_z_mm"]
                 # 剩余视差(向量,非点)换回基座系: 只乘旋转,平移不参与
-                corr = (T_from(ep["position"], ep["orientation"])[:3, :3]
-                        @ T_x[:3, :3] @ r)
+                rb = (T_from(ep["position"], ep["orientation"])[:3, :3]
+                      @ T_x[:3, :3] @ r)
+                if ign_y:
+                    # 基座系 y(≈沿光轴的深度,小码远距时 ±4mm 跳)不判不修:
+                    # 横向残差 = 基座 x/z,按 XY 容差判。否则闸门会追着深度
+                    # 噪声一步步修(12-01 实测 3~5 步不收敛,8~13s)
+                    d_y_raw = float(rb[1]) * 1000.0
+                    corr = np.array([rb[0], 0.0, rb[2]])
+                    cxy = float(np.hypot(rb[0], rb[2])) * 1000
+                    cz = 0.0
+                    crit = "视差(不含y)"
+                    ok = cxy <= gate["tol_xy_mm"]
+                else:
+                    cxy = float(np.hypot(r[0], r[1])) * 1000
+                    cz = float(abs(r[2])) * 1000
+                    crit = "视差"
+                    ok = cxy <= gate["tol_xy_mm"] and cz <= gate["tol_z_mm"]
+                    corr = rb
             else:
                 # 旧参考缺 end_pose: 退化为测量稳定性(码静止→Δ 应不变)
                 dd = d - d0
@@ -1328,13 +1521,18 @@ class ArmLoop:
                 if dxy <= gate["tol_xy_mm"] and dz <= gate["tol_z_mm"]
                 else "基座Δ也超差 → 疑似码/工装被挪,人工确认后重录参考")
         if dyaw_cam is not None and abs(dyaw_cam) > tol_yaw:
-            hint += (f";画面角 {dyaw_cam:+.1f}° 未收敛"
-                     + (f"(基座系 {dyaw_base:+.1f}° = 码真被转了,"
-                        "重录参考)"
-                        if dyaw_base is not None
-                        and abs(dyaw_base) > tol_yaw
-                        else "(基座系码角正常 = 到位姿态差,"
-                        "重录参考/查回放残差)"))
+            if dyaw_base is not None and abs(dyaw_base) > tol_yaw:
+                why = f"(基座系 {dyaw_base:+.1f}° = 码真被转了,重录参考)"
+            elif dyaw_base is not None:
+                why = "(基座系码角正常 = 到位姿态差,重录参考/查回放残差)"
+            elif not yb_ok:
+                # 码 x 轴≈基座 Z 轴: θ基座是噪声,分不清"码转了"还是"到位姿态差"
+                # —— 旧版在这里拿噪声读数硬判"码真被转了"(12-01 13:16 的
+                # "基座系 -3.3° = 码真被转了"即误判),只说事实
+                why = "(码x轴≈基座Z轴,基座系码角无法判读: 分不清码转还是到位差,人工确认)"
+            else:
+                why = "(基座系码角不可用,人工确认)"
+            hint += f";画面角 {dyaw_cam:+.1f}° 未收敛" + why
         raise ValueError(f"闸门[{where}] {gate['iterations']} 步修正后仍超差"
                          f"({crit} {cxy:.1f}/{cz:.1f}mm"
                          + (f",画面角 {dyaw_cam:+.1f}°"
@@ -1342,6 +1540,22 @@ class ArmLoop:
                          + f",基座Δ {dxy:.1f}/{dz:.1f}mm) —— 停线。{hint}")
 
     # ------------------------------------------------------------ 左臂: 视觉吸取
+    def _pick_or_skip(self, tag: str, from_current: bool = True):
+        """左臂视觉吸取,或按 arms.armleft.skip_pick 跳过(2026-12-01)。
+
+        skip_pick(按方案保存,默认关): 只测 PBVS/放料位用 —— A1 到位后不
+        检测、不动臂、不吸真空,直接去 A2。A2 处的"放料"只是断真空指令,
+        令牌/推杆/升降时序不变(裁剪方案靠断真空次数做料仓校验,不受影响)。
+        关着时就是原来的 scan_and_pick 调用,行为逐位不变。
+        tag 只进日志(pick1/pick2/…),区分循环里的第几次吸取。"""
+        if self.runner.cfg["arms"][self.arm].get("skip_pick"):
+            self.say(f"视觉吸取已跳过({tag};左臂『跳过视觉吸取』已勾选)"
+                     " —— 不检测不吸取,A1 到位后直接去 A2")
+            self.runner.runlog.event("action_skip", self.arm, action=tag,
+                                     reason="skip_pick")
+            return
+        self.scan_and_pick(from_current=from_current)
+
     def scan_and_pick(self, from_current: bool = False):
         """物料检测 + 吸取 —— 与『物料检测』页一步到位同款行为:
         ①回放扫描位→YOLO+深度定位 ②③按 pick 配置 motion_mode 二选一:
@@ -1548,7 +1762,7 @@ class ArmLoop:
         return any(bool(w.get("center"))
                    for nm in names for w in acts[nm]["waypoints"])
 
-    def _latch_startup_delta(self):
+    def _latch_startup_delta(self, adopt: dict | None = None):
         """启动PBVS定标(gate.mode=startup): 流程首个启用的闸门收敛后,
         把 Δ锚 固化为本轮全程修正 —— 本臂所有非空动作的各路点
         end_pose+Δ 后以"该点示教关节"为起点重解 IK(同分支,45°跳解
@@ -1572,31 +1786,46 @@ class ArmLoop:
         刚体运动是精确分解),姿态跟着转(夹爪对齐转过的工件),日志带
         转轴便于核对。到位姿态差不进传播(下游回放示教关节,姿态本来
         就对)。FK 复核同步刚体化。老参考没存 R_marker_base → 仅平移,
-        行为与纯平移版逐位一致。"""
-        off = (self._startup_meas_d if self._startup_meas_d is not None
-               else self._gate_offset)
+        行为与纯平移版逐位一致。
+
+        adopt(2026-12-01 启动误差跨臂共享,见 _adopt_shared_startup): 不用
+        本臂测量,直接沿用对臂"实际应用的刚体运动" —— 已换算到本臂基座系
+        (_right_motion_to_left): off=平移, dR/dtheta/daxis=码转(None=无),
+        pivot=参考码位置。重解/FK 复核/失败停线与自测是同一段代码。
+        定标成功后把实际应用的运动留在 _startup_applied 供对臂沿用。"""
+        if adopt is None:
+            off = (self._startup_meas_d if self._startup_meas_d is not None
+                   else self._gate_offset)
+            dR = self._startup_meas_dR
+            dtheta = self._startup_meas_dtheta  # 仅消息/日志用(ΔR 的角度)
+            daxis = self._startup_meas_daxis
+            marker_pos = self._startup_meas_marker
+            head = "启动PBVS"
+        else:
+            off = np.asarray(adopt["off"], float)
+            dR = adopt.get("dR")
+            dtheta = adopt.get("dtheta")
+            daxis = adopt.get("daxis")
+            marker_pos = adopt.get("pivot")
+            head = "启动PBVS·左臂沿用右臂Δ"
         self._gate_offset = None
         self._startup_delta = np.zeros(3)
         self._shifted_wps = {}
-        dR = self._startup_meas_dR
-        dtheta = self._startup_meas_dtheta      # 仅消息/日志用(ΔR 的角度)
-        daxis = self._startup_meas_daxis
-        marker_pos = self._startup_meas_marker
         rot_min = float(self.runner.cfg["gate"].get("rot_min_deg", 0.5))
         if dR is not None and abs(dtheta) < rot_min:
             dR = dtheta = None                  # 角度死区,不值得重解姿态
         if dR is not None and marker_pos is None:
-            self.say(f"启动PBVS: ⚠ 测到码转 {dtheta:+.1f}° 但缺码位置,"
+            self.say(f"{head}: ⚠ 测到码转 {dtheta:+.1f}° 但缺码位置,"
                      "旋转不传播(仅平移)—— 重录参考可修")
             dR = dtheta = None
         if off is None:
-            self.say("启动PBVS: 闸门通过但无 Δ(未取到测量值),"
+            self.say(f"{head}: 闸门通过但无 Δ(未取到测量值),"
                      "后续按原示教回放")
             return
         mm = float(np.linalg.norm(off)) * 1000.0
         if mm < float(self._mv_cfg()["reanchor_min_mm"]) \
                 and dR is None:
-            self.say(f"启动PBVS: Δ {mm:.2f}mm < "
+            self.say(f"{head}: Δ {mm:.2f}mm < "
                      f"{self._mv_cfg()['reanchor_min_mm']}mm 死区,"
                      "后续按原示教回放")
             return
@@ -1612,7 +1841,7 @@ class ArmLoop:
                 ep = w.get("end_pose") or {}
                 if not ep.get("position") or not ep.get("orientation"):
                     raise ValueError(
-                        f"启动PBVS: {name}{'右仓' if bin == 'R' else ''}"
+                        f"{head}: {name}{'右仓' if bin == 'R' else ''}"
                         f" 点{i + 1} 缺 end_pose ——"
                         " 重新示教一遍该动作即可补全")
                 p_t = np.asarray(ep["position"], float)
@@ -1659,7 +1888,7 @@ class ArmLoop:
                     if resid_mm > 0.5:
                         dmm = np.round(np.asarray(off, float) * 1000.0, 1)
                         raise ValueError(
-                            f"启动PBVS: {name}{'右仓' if bin == 'R' else ''}"
+                            f"{head}: {name}{'右仓' if bin == 'R' else ''}"
                             f" 点{i + 1} 重解后 FK 复核残差 "
                             f"{resid_mm:.2f}mm(≠Δ {dmm.tolist()}mm"
                             + (f"+转{dtheta:.1f}°" if dR is not None
@@ -1674,7 +1903,7 @@ class ArmLoop:
                         new.append(dict(w))   # 低于运动分辨率: 关节不变
                         continue
                     raise ValueError(
-                        f"启动PBVS: {name}{'右仓' if bin == 'R' else ''}"
+                        f"{head}: {name}{'右仓' if bin == 'R' else ''}"
                         f" 点{i + 1} 平移 "
                         f"{np.round(off * 1000.0, 1).tolist()}mm"
                         + (f"+转{dtheta:.1f}°" if dR is not None
@@ -1708,13 +1937,23 @@ class ArmLoop:
                 report.append((f"{name}{'[右仓]' if bin == 'R' else ''}", dj))
         self._startup_delta = np.asarray(off, float)
         self._shifted_wps = shifted
-        src = "实测码位移" if self._startup_meas_d is not None else "Δ锚"
+        if adopt is None:
+            src = "实测码位移" if self._startup_meas_d is not None else "Δ锚"
+        else:
+            src = f"沿用右臂({adopt.get('src') or '实测码位移'})"
+        # 实际应用的刚体运动(本臂基座系)留给对臂沿用;rot_min 死区过滤后
+        # 的 dR 才算数,所以放在这里记而不是在闸门里
+        self._startup_applied = {
+            "off": np.asarray(off, float).copy(), "dR": dR,
+            "dtheta": dtheta, "daxis": daxis, "pivot": marker_pos, "src": src}
         # 转轴明示: 本机几何 ≈基座Y(工具Z/码法向沿+Y),一眼核对应用的轴
         rot_txt = (f"+转{dtheta:.1f}°绕轴{np.round(daxis, 2).tolist()}"
                    f"(过参考码 {np.round(marker_pos, 3).tolist()}m)"
                    if dR is not None else "")
-        self.say(f"启动PBVS: ✓ 定标 Δ={np.round(off * 1000.0, 1).tolist()}mm"
-                 f"{rot_txt}({src}),{len(shifted)} 个动作路点已重解"
+        from_txt = ("" if adopt is None else
+                    f",右臂系 Δ={adopt.get('src_off_mm')}mm 已换算到左臂基座系")
+        self.say(f"{head}: ✓ 定标 Δ={np.round(off * 1000.0, 1).tolist()}mm"
+                 f"{rot_txt}({src}{from_txt}),{len(shifted)} 个动作路点已重解"
                  f"(FK 复核最大残差 {max_fk:.2f}mm;各动作关节最大变化 "
                  + ", ".join(f"{n} {d:.1f}°" for n, d in report)
                  + "),本轮及后续轮次不再闸门")
@@ -1725,7 +1964,10 @@ class ArmLoop:
             delta_rot_axis=(np.round(daxis, 3).tolist()
                             if dR is not None else None),
             delta_src=src, fk_resid_mm=round(max_fk, 3),
-            actions={n: round(float(d), 2) for n, d in report})
+            actions={n: round(float(d), 2) for n, d in report},
+            **({} if adopt is None else
+               {"shared_from": "armright",
+                "source_delta_mm": adopt.get("src_off_mm")}))
 
     def _gate_or_skip(self, obs_action: str, which: str, where: str):
         """段后对准闸门: 观察位动作有路点才测(Δ 锚在观察位末点上,
@@ -1803,6 +2045,81 @@ class ArmLoop:
             dur_s=round(time.time() - t0, 2))
 
     def _startup_pbvs(self, obs_action: str, which: str, where: str):
+        """启动PBVS(流水线3 右臂专用入口)的收尾保证: 无论定标成功/停用/
+        无参考/中途抛错,退出前都置 startup_done —— 跨臂共享时左臂等的
+        就是它(_adopt_shared_startup;2026-12-01)。本体见 _startup_pbvs_run。"""
+        try:
+            self._startup_pbvs_run(obs_action, which, where)
+        finally:
+            done = getattr(self, "startup_done", None)
+            if done is not None:
+                done.set()
+
+    def _adopt_shared_startup(self) -> bool:
+        """左臂沿用右臂本次的启动误差(gate.share_startup,2026-12-01)。
+        裁剪方案左臂循环首轮、第一个吃 Δ 的动作(A1)之前调一次。
+
+        右臂的启动PBVS 在它自己的线程里做(回观察位→测→重解),这里等它
+        收尾(startup_done)再决定:
+          - 定标成功 → 把它"实际应用的刚体运动"(_startup_applied,右基座系)
+            经 _right_motion_to_left 换算到左臂基座系,走
+            _latch_startup_delta(adopt=…) 重解左臂全部路点(与右臂自测同
+            一段代码: 45°跳解护栏/FK 复核/失败即停线)。此后左臂自己的
+            A2 闸门按"启动PBVS已定标"跳过,全程按平移关节回放。
+          - 没定标(PBVS 停用/无参考/Δ 在死区内/裁剪机构测试的臂占位)
+            → 左臂什么都不动: 自身闸门配置照常(启用则自测,否则按示教回放)。
+          - 右臂没在跑(单臂左测),或按 _loop_right 的判据它本次不会做
+            启动PBVS(B2_pick 无路点)→ 不等,同上。
+        等待可软停(_wait_evt);右臂启动中途失败会置全线 abort,这里随之
+        抛 _Abort —— 不会带着半个 Δ 往下走。返回 True=已沿用并重解。"""
+        if not self._share_startup_on():
+            return False
+        arms = getattr(self.runner, "arms", None) or {}
+        src = arms.get("armright")
+        if src is None or not self.runner.cfg["arms"]["armright"][
+                "actions"]["B2_pick"]["waypoints"]:
+            why = ("右臂未运行(单臂测试)" if src is None
+                   else "右臂 B2_pick 无路点,本次不做启动PBVS")
+            self.say(f"启动误差共享: {why} —— 左臂无 Δ 可沿用,"
+                     "按左臂自身 PBVS 配置处理")
+            self.runner.runlog.event("startup_share", self.arm,
+                                     result="no_source", why=why)
+            return False
+        evt = getattr(src, "startup_done", None)
+        if evt is None:                         # 非 __init__ 建的壳: 不等
+            self.say("启动误差共享: 右臂线程不支持启动定标回执 —— 左臂无 Δ"
+                     "可沿用,按左臂自身 PBVS 配置处理")
+            self.runner.runlog.event("startup_share", self.arm,
+                                     result="no_source", why="no_event")
+            return False
+        self.set_phase("wait_pbvs_share")
+        self.say("启动误差共享: 等右臂启动PBVS 定标(回观察位+测码+重解),"
+                 "拿到 Δ 后换算到左臂基座系沿用给左臂全部路点"
+                 " —— 请勿按停止")
+        t0 = time.monotonic()
+        self._wait_evt(evt)
+        waited = round(time.monotonic() - t0, 2)
+        ap = getattr(src, "_startup_applied", None)
+        if not ap or ap.get("off") is None:
+            self.say("启动误差共享: 右臂本次未定标(PBVS 停用/无参考/未测到/"
+                     "Δ 在死区内)—— 左臂无 Δ 可沿用,按左臂自身 PBVS 配置处理")
+            self.runner.runlog.event("startup_share", self.arm,
+                                     result="none", waited_s=waited)
+            return False
+        self._latch_startup_delta(adopt=_right_motion_to_left(ap))
+        self.runner.runlog.event(
+            "startup_share", self.arm, result="adopted", waited_s=waited,
+            right_delta_mm=[round(float(v) * 1000.0, 2) for v in ap["off"]],
+            left_delta_mm=[round(float(v) * 1000.0, 2)
+                           for v in self._startup_delta])
+        return True
+
+    def _share_startup_on(self) -> bool:
+        """启动误差跨臂共享开关(gate.share_startup;仅 startup 模式有意义)。"""
+        g = self.runner.cfg.get("gate") or {}
+        return bool(g.get("share_startup")) and g.get("mode") == "startup"
+
+    def _startup_pbvs_run(self, obs_action: str, which: str, where: str):
         """启动PBVS(流水线3 右臂专用入口)。
         槽位记了独立观察位(obs_pose,右臂默认=B5点1 初始位): 自己回
         观察位再测,调用方无需先就位;没记则调用方须已把臂停在观察位
@@ -1861,7 +2178,7 @@ class ArmLoop:
             self._cycle_phases, self._cycle_actions, self._cycle_gates = \
                 [], [], []
             self.post_grip("start")
-            self.scan_and_pick()
+            self._pick_or_skip("pick", from_current=False)
             if ser and not self.single_shot:
                 self.runner.handoff.wait_fixture("EMPTY", self)
             wp_center = self._has_center_marks(
@@ -1928,6 +2245,7 @@ class ArmLoop:
                 pass
 
         home_done = False
+        shared_done = False    # 启动误差跨臂共享只做一次(首轮,见下)
         # 上一轮推②的完成状态(fin2 线程置位): 放下1摞前等托盘让位。
         # 注意不能用句柄直接 wait —— fin2 已把句柄收走,再 wait 会报
         # "不存在或已收尾"(15:07 实跑踩过)
@@ -1984,9 +2302,16 @@ class ArmLoop:
                 finally:
                     lift_done.set()
             self._spawn(_lift_mid, f"cutter-liftmid-{self.cycles + 1}")
+            if not shared_done:
+                # 启动误差跨臂共享(gate.share_startup,2026-12-01): 首轮一次。
+                # A1 是左臂第一个吃 Δ 的动作,必须在它之前沿用完;放在这里
+                # 是让上面的启动回零/升降线程先并行走掉,等待不白占节拍。
+                # 开关关着时是空操作(直接 return),行为与原先逐位一致。
+                shared_done = True
+                self._adopt_shared_startup()
             # ── 第 1 摞: 吸取 → A2 点2 →(等上轮推②让位)→ 放 ──
             self.play_action("A1_transfer")            # A1=吸取位
-            self.scan_and_pick(from_current=True)      # 到位后自动视觉吸取
+            self._pick_or_skip("pick1")                # 到位后自动视觉吸取
             self.post_grip("A1_transfer")
             self.play_action("A2_place", wp_range=(0, 2))   # 到点2等/放
             if prev_done is not None:
@@ -2020,7 +2345,7 @@ class ArmLoop:
                 released += 1            # [2:] 段内真空已释放(下降点)
             # ── 第 2 摞: 吸取(与升降/推①并行)→ A2 点2 等推杆回位 → 放 ──
             self.play_action("A1_transfer")
-            self.scan_and_pick(from_current=True)
+            self._pick_or_skip("pick2")
             self.post_grip("A1_transfer")
             self.play_action("A2_place", wp_range=(0, 2))   # 回点2等推杆
             self.set_phase("cutter_wait_push1")
@@ -3131,9 +3456,12 @@ def test_align_gate(robot: TianlianRobot, cameras: FlowCameras,
     if ref.get("yaw_cam_deg") is not None \
             and m.get("yaw_cam_deg") is not None:
         dyaw_cam = round(_wrap180(m["yaw_cam_deg"] - ref["yaw_cam_deg"]), 2)
-        dyaw_base = round(_wrap180(m["yaw_base_deg"] - ref["yaw_base_deg"]),
-                          2) if ref.get("yaw_base_deg") is not None \
-            and m.get("yaw_base_deg") is not None else None
+        # 码 x 轴≈基座 Z 轴时 θ基座 是噪声(_yaw_base_ok) → 不报
+        dyaw_base = (round(_wrap180(m["yaw_base_deg"]
+                                    - ref["yaw_base_deg"]), 2)
+                     if _yaw_base_ok(m.get("R_marker_base"))
+                     and ref.get("yaw_base_deg") is not None
+                     and m.get("yaw_base_deg") is not None else None)
     tol_yaw = float(g.get("tol_yaw_deg", 1.0))
     yaw_ok = dyaw_cam is None or abs(dyaw_cam) <= tol_yaw
     # ΔR 预览: 传播会跟转多少/绕什么轴(参考未存 R 矩阵时 None)
@@ -3144,24 +3472,49 @@ def test_align_gate(robot: TianlianRobot, cameras: FlowCameras,
         drot_deg, drot_axis = _rot_angle_axis(dR)
         drot_deg = round(drot_deg, 2)
         drot_axis = np.round(drot_axis, 2).tolist()
-    verdict = ("PASS(T1 免修)" if np.hypot(d[0], d[1]) <= g["tol_xy_mm"]
-               and abs(d[2]) <= g["tol_z_mm"] and yaw_ok else
-               "NEED-FIX(会触发 T2 修正)" if max(abs(d[0]), abs(d[1]),
-                                                  abs(d[2])) <=
+    max_rot = float(g.get("max_corr_deg", 10.0))
+    rot_prop = bool(g.get("rot_propagate", True))   # 关着=码姿态不参与判定/传播
+    # 与 align_gate 同口径: 忽略 y 只认 x/z;旋转只留 rot_axis 指定轴的分量
+    ign_y = g.get("mode") == "startup" and bool(g.get("ignore_y"))
+    d_eff = np.array([d[0], 0.0, d[2]]) if ign_y else d
+    ax_only = str(g.get("rot_axis") or "any").lower()
+    ang_u = None                                  # 实际会传播的转角(°)
+    if drot_deg is not None and rot_prop:
+        _, ang_u, ax_u = _restrict_rot_axis(
+            np.array(m["R_marker_base"], float)
+            @ np.array(ref["R_marker_base"], float).T, ax_only)
+        ang_u = round(float(ang_u), 2)
+        ax_u = [round(float(v), 2) for v in ax_u]
+    else:
+        ax_u = None
+    verdict = ("PASS(T1 免修)" if np.hypot(d_eff[0], d_eff[1]) <= g["tol_xy_mm"]
+               and abs(d_eff[2]) <= g["tol_z_mm"] and yaw_ok else
+               "NEED-FIX(会触发 T2 修正)" if max(abs(d_eff[0]), abs(d_eff[1]),
+                                                  abs(d_eff[2])) <=
                g["max_corr_mm"] and (dyaw_cam is None
-                                     or abs(dyaw_cam)
-                                     <= float(g.get("max_corr_deg", 10.0)))
-               and (drot_deg is None
-                    or drot_deg <= float(g.get("max_corr_deg", 10.0)))
+                                     or abs(dyaw_cam) <= max_rot)
+               and (ang_u is None or ang_u <= max_rot)
                else "REFUSE(超修正上限,停线)")
+    if ign_y:
+        verdict += f";实测 y {d[1]:+.1f}mm 已忽略(只校 x/z)"
     if drot_deg is not None and drot_deg > float(g.get("rot_min_deg", 0.5)):
-        verdict += (f";码转{drot_deg:.1f}°绕{drot_axis}"
-                    "(startup 传播将按此轴跟转)")
+        if ang_u is None:
+            verdict += (f";码姿态读数 {drot_deg:.1f}°绕{drot_axis}"
+                        "(只作参考: 『定标连带码旋转』未勾选,不传播)")
+        elif ax_only in ("x", "y", "z"):
+            verdict += (f";只留绕基座 {ax_only.upper()} 的分量: {ang_u:+.1f}°"
+                        f"(原始读数 {drot_deg:.1f}°绕{drot_axis};≥ 旋转死区 "
+                        f"{float(g.get('rot_min_deg', 0.5)):g}° 才传播)")
+        else:
+            verdict += (f";码转{drot_deg:.1f}°绕{drot_axis}"
+                        "(startup 传播将按此轴跟转)")
     return {"ok": True, "arm": arm, "which": which,
             "measured_p_base": m["p_base"], "ref_p_base": ref["p_base"],
             "delta_mm": [round(float(v), 2) for v in d],
             "dyaw_cam_deg": dyaw_cam, "dyaw_base_deg": dyaw_base,
             "drot_deg": drot_deg, "drot_axis": drot_axis,
+            "drot_used_deg": ang_u, "rot_axis": ax_only,
+            "ignore_y": ign_y,
             "key": m["key"], "ref_key": ref.get("key"),
             "z_cam_mm": m["z_cam_mm"], "verdict": verdict,
             "spread_mm": m.get("spread_mm"),

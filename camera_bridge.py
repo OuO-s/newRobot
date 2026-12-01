@@ -573,7 +573,10 @@ class BridgeNode(Node):
                 ARM_PROXY["sem"].acquire(timeout=60.0)
         except Exception:                                # noqa: BLE001
             pass
-        cmd = (f"sleep 1.5; exec {sys.executable} "
+        # 旧版 sleep 1.5:SIGKILL 后旧进程尚在退出、端口未释放时新进程就
+        # bind,必撞 EADDRINUSE。现由 main() 的绑端口重试兜底(最多 30s),
+        # 这里只留一个让旧进程先倒下的短延时。
+        cmd = (f"sleep 2.5; exec {sys.executable} "
                f"{os.path.abspath(__file__)} {' '.join(sys.argv[1:])}")
         subprocess.Popen(["/bin/bash", "-c", cmd], start_new_session=True)
         os.kill(os.getpid(), signal.SIGKILL)
@@ -656,9 +659,25 @@ def main() -> None:
     # (2026-10-28 实证:242 次重启全因 domain 0)。setdefault 不覆盖显式值。
     os.environ.setdefault("ROS_DOMAIN_ID", "25")
     os.environ.setdefault("ROS_LOCALHOST_ONLY", "0")
+    # 绑端口带重试(2026-12-01):看门狗重生的进程 1.5s 后到位时,旧实例可能
+    # 还没释放端口,或 webapp _ensure_cam_bridge 抢先 Popen 了一个新桥占着它
+    # —— 旧版此时直接 OSError 98 崩掉,"换新进程"这条自愈路等于永远走不通
+    # (日志里成片的 Address already in use 即此)。最多等 30s。
+    httpd = None
+    for _ in range(150):
+        try:
+            httpd = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+            break
+        except OSError as e:
+            if e.errno != 98:                    # EADDRINUSE
+                raise
+            time.sleep(0.2)
+    if httpd is None:
+        raise SystemExit(f"端口 {args.port} 30s 内未释放,放弃启动")
+    # 端口到手才建 ROS 实体:等待期间起 participant 只会多一个收不到帧的
+    # 僵尸订阅者(hub 侧按订阅者计数起停深度管线)
     rclpy.init()
     node = BridgeNode(cams)
-    httpd = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     print(f"CAMERA_BRIDGE_READY port={args.port} cams={','.join(cams)} "
           f"max_width={args.max_width} quality={args.jpeg_quality}", flush=True)

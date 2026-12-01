@@ -1,0 +1,90 @@
+{
+  "stations": [
+    {
+      "name": "000",
+      "x": 0.07999992370605469,
+      "y": -0.009999752044677734,
+      "yaw": 0.0,
+      "turn": true,
+      "work": false,
+      "source": "poi"
+    },
+    {
+      "name": "001",
+      "x": 3.0,
+      "y": -1.7699995040893555,
+      "yaw": 3.140000104904175,
+      "turn": true,
+      "work": true,
+      "source": "poi"
+    },
+    {
+      "name": "002",
+      "x": 5.849999904632568,
+      "y": -1.799999713897705,
+      "yaw": 3.140000104904175,
+      "turn": true,
+      "work": true,
+      "source": "poi"
+    },
+    {
+      "name": "003",
+      "x": 8.639999389648438,
+      "y": -1.7899994850158691,
+      "yaw": 3.140000104904175,
+      "turn": true,
+      "work": true,
+      "source": "poi"
+    },
+    {
+      "name": "004",
+      "x": 11.529999732971191,
+      "y": -1.6899995803833008,
+      "yaw": 3.140000104904175,
+      "turn": true,
+      "work": true,
+      "source": "poi"
+    },
+    {
+      "name": "005",
+      "x": 14.489999771118164,
+      "y": -1.6899995803833008,
+      "yaw": 3.140000104904175,
+      "turn": true,
+      "work": true,
+      "source": "poi"
+    },
+    {
+      "name": "000",
+      "x": 0.07999992370605469,
+      "y": -0.009999752044677734,
+      "yaw": 0.0,
+      "turn": true,
+      "work": false,
+      "source": "poi"
+    }
+  ],
+  "poses": {
+    "arrive": {
+      "armleft": null,
+      "armright": null
+    },
+    "leave": {
+      "armleft": null,
+      "armright": null
+    }
+  },
+  "settings": {
+    "rounds": 1,
+    "flow_rounds": 1,
+    "arm_order": "both",
+    "nav_mode": 0,
+    "speed_ratio": 1.0,
+    "leg_timeout_s": 300,
+    "arrive_tol_m": 0.05,
+    "arrive_tol_deg": 5.0,
+    "arrive_retries": 1,
+    "pose_tol_deg": 1.5,
+    "pose_timeout_s": 60
+  }
+}

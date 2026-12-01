@@ -105,6 +105,11 @@ DEFAULTS: dict = {
     "arms": {
         "armleft": {
             "cam_role": "left",
+            # 跳过视觉吸取(2026-12-01): true=流水线左臂循环里 A1 到位后不检测、
+            # 不吸取,直接去 A2 —— 只测 PBVS/放料位用(A2 处的"放料"只是断真空
+            # 指令,令牌/机构时序不变)。按方案独立保存,默认关;老方案文件
+            # 不带此键=关。
+            "skip_pick": False,
             "align": {
                 "enabled": True,
                 "marker": {"type": "aruco", "id": 0},   # 中间件码(左臂视角)
@@ -168,12 +173,37 @@ DEFAULTS: dict = {
         "tol_yaw_deg": 1.0,       # 画面角容差(旋转修正,2026-11-18)
         "max_corr_deg": 10.0,     # 单次旋转修正上限,超此值=码被转/姿态大变
         "rot_min_deg": 0.5,       # 启动传播旋转死区(小于不重解姿态)
+        "rot_propagate": True,    # 启动定标是否连带传播码旋转(见下)
+        # rot_axis(2026-12-01): 传播旋转只保留哪个基座轴的分量 —— any=完整
+        # 实测 ΔR(原行为);x/y/z=只留绕该轴的转角,其余轴的读数不传播也不致
+        # 停线。臂基座系 y 是上下高度轴: 绕 Y=码在水平面内转了多少(整机
+        # 停歪的朝向,=画面角,最稳),绕 X/Z 是倾斜噪声。
+        "rot_axis": "any",
+        # ignore_y(2026-12-01,仅 startup 模式): true=启动定标只认基座系
+        # x/z 的位移,y 一律当 0(不判收敛、不修、不进 Δ)。理由: ①整机停靠
+        # 误差在水平面内,高度不变(y 是臂基座系的上下轴);②两臂相机从正上方
+        # 看平放的码,光轴≈基座 y,y≈码到相机的距离,深度靠码在画面里的
+        # 大小反推,小码远距时两次测量间整体跳 ±4mm(x/z 稳定在零点几
+        # mm)—— 闸门会追着它修 3~5 步不收敛。
+        "ignore_y": False,
         "iterations": 3,          # 最大修正步数(每步=测一次+修一次)
         "frames": 5,              # 每次测量取几帧中值(多帧压 PnP 抖动)
         "settle_s": 0.8,          # 到观察位后等稳定
         "reanchor_max_mm": 25.0,  # 重锚Δ超此值=参考与示教不配套,停线(0=关)
         "hold_open_s": 1.5,       # 真空断开后等物料脱附
         "hold_grab_s": 1.5,       # 真空建立等待
+        # ↑ rot_propagate(2026-12-01): true=原行为(startup 模式把实测码姿态
+        # 变化 ΔR 当真转角,重解全臂路点姿态;超 max_corr_deg 拒停)。false=
+        # 只按实测平移量定标: 不传旋转,也不因码姿态读数拒停。小码远距时
+        # 码的倾斜姿态测不准(12-01 同一块没动的码 16 次读数 0~3.7° 随机
+        # 跳、离群到 22°),噪声会被当成转角下发给全部路点(跨臂共享时
+        # 连对臂一起转)。整机真带角度挪动的场景才需要 true。按方案保存。
+        # 启动误差跨臂共享(2026-12-01): startup 模式 + 裁剪方案的双臂整线
+        # 下,右臂启动PBVS 定标出的 Δ(含码转)按两臂基座系的固定关系换算
+        # (x 同号,y/z 取反,见 flow._R2L_R)后同时应用到左臂全部路点;左臂
+        # 首轮 A1 前先等右臂量完,自身闸门跳过。右臂未定标或没在跑时左臂
+        # 行为不变。按方案独立保存,默认关 —— 老方案文件不带此键=关。
+        "share_startup": False,
     },
     "move": {
         "speed": 15,              # 动作回放/修正移动速度%
@@ -479,6 +509,21 @@ def update_config(patch: dict) -> dict:
         for k in ("settle_s", "hold_open_s", "hold_grab_s"):
             if k in g:
                 g[k] = float(min(max(float(g[k]), 0.0), 10.0))
+        if "share_startup" in g:
+            # 只收真布尔: "false"/0 这类经 bool() 会变 True,必须拒掉
+            if not isinstance(g["share_startup"], bool):
+                raise ValueError("gate.share_startup 只能是 true/false")
+        if "rot_propagate" in g:
+            if not isinstance(g["rot_propagate"], bool):
+                raise ValueError("gate.rot_propagate 只能是 true/false")
+        if "ignore_y" in g:
+            if not isinstance(g["ignore_y"], bool):
+                raise ValueError("gate.ignore_y 只能是 true/false")
+        if "rot_axis" in g:
+            v = str(g["rot_axis"] or "any").lower()
+            if v not in ("any", "x", "y", "z"):
+                raise ValueError("gate.rot_axis 只能是 any/x/y/z")
+            g["rot_axis"] = v
         cfg["gate"] = _deep_merge(cfg["gate"], g)
     if "move" in patch:
         m = patch["move"]
@@ -535,6 +580,11 @@ def update_config(patch: dict) -> dict:
         if not p:
             continue
         slot = cfg["arms"][arm]
+        if arm == "armleft" and "skip_pick" in p:
+            # 只收真布尔: "false"/0 经 bool() 会变 True,必须拒掉
+            if not isinstance(p["skip_pick"], bool):
+                raise ValueError("armleft.skip_pick 只能是 true/false")
+            slot["skip_pick"] = p["skip_pick"]
         if "cam_role" in p:
             if p["cam_role"] not in ("left", "head", "right"):
                 raise ValueError("cam_role 只能是 left/head/right")
@@ -954,6 +1004,55 @@ def readiness(cfg: dict | None = None, only: str | None = None) -> dict:
             warnings.append("裁剪方案编排: 左臂每轮 视觉吸两摞→放裁剪放料区"
                             "→两推(联动升降 中间点→最低→最高),右臂在最高点"
                             "一次夹两摞入料仓;中心互斥已停用(左右半区)")
+        if cc.get("sim") and want_l:
+            # SIM 下升降指令只睡不动: 左臂却按"升降在中间点"的示教高度去
+            # A2 放料 —— 台面若还停在最高点(上一轮推②的终态),吸嘴会怼上去
+            warnings.append("裁剪机构 SIM + 左臂运行: 升降台不会真的回零/降"
+                            "到中间点,左臂仍按『升降在中间点』的示教高度到 "
+                            "A2 放料 —— 启动前确认升降台实际高度与示教时"
+                            "一致,否则吸嘴/托盘会相撞")
+    if gate_on and cfg["gate"].get("mode") == "startup" \
+            and cfg["gate"].get("rot_propagate") is False:
+        warnings.append("启动定标不传播码旋转(『定标连带码旋转』未勾选): 只按"
+                        "实测平移量定标,码姿态读数不参与(整机真带角度挪动"
+                        "的场景才需要勾上)")
+    if gate_on and cfg["gate"].get("mode") == "startup" \
+            and cfg["gate"].get("ignore_y"):
+        warnings.append("启动定标忽略 y 位移(『忽略 y』已勾选): 只测只修 x/z,"
+                        "y 当 0(y 是上下高度轴,也是相机光轴方向(从正上方看平放"
+                        "的码),小码远距时最不准;整机停靠误差在水平的 x/z 上)")
+    if gate_on and cfg["gate"].get("mode") == "startup" \
+            and cfg["gate"].get("rot_propagate", True) \
+            and str(cfg["gate"].get("rot_axis") or "any").lower() in ("x", "y", "z"):
+        ax = str(cfg["gate"]["rot_axis"]).upper()
+        warnings.append(f"启动定标的码旋转只留绕基座 {ax} 的分量(『传播旋转轴』),"
+                        "其余轴的读数不传播、也不致停线(y 是上下高度轴: 绕 y=整机停歪的朝向)")
+    if la.get("skip_pick") and want_l:
+        warnings.append("左臂视觉吸取已跳过(『跳过视觉吸取』已勾选): A1 到位后"
+                        "不检测、不吸取,直接去 A2,A2 处只发断真空指令 —— "
+                        "仅用于测 PBVS/放料位,正式跑前取消勾选")
+    # —— 启动误差跨臂共享(gate.share_startup,2026-12-01): 生效条件逐项提示 ——
+    if (cfg.get("gate") or {}).get("share_startup"):
+        if cfg["gate"].get("mode") != "startup":
+            warnings.append("启动误差共享已勾选,但闸门模式不是『启动测一次』"
+                            " —— 不生效(共享是启动PBVS 的延伸)")
+        elif not cc.get("enabled"):
+            warnings.append("启动误差共享已勾选,但裁剪编排未启用 —— 不生效"
+                            "(右臂独立观察位的启动PBVS 属裁剪编排)")
+        elif only == "armleft":
+            warnings.append("启动误差共享: 单臂左测时右臂不运行,左臂无 Δ 可"
+                            "沿用,按左臂自身 PBVS 配置处理(只在双臂整线生效)")
+        else:
+            rr = ra.get("align") or {}
+            if not rr.get("enabled", True) or not rr.get("ref"):
+                warnings.append("启动误差共享已勾选,但右臂 PBVS 未启用或未"
+                                "记录参考 —— 右臂启动时不会定标,左臂无 Δ "
+                                "可沿用")
+            elif only is None:
+                warnings.append("启动误差共享已启用: 左臂首轮先等右臂启动"
+                                "PBVS 定标,再把同一 Δ 换算到左臂基座系"
+                                "(y/z 取反)应用到左臂全部路点(A1 也在内);"
+                                "右臂未定标时左臂按自身 PBVS 配置处理")
     return {"ok": not missing, "missing": missing, "warnings": warnings}
 
 

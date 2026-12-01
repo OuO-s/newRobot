@@ -54,6 +54,7 @@ const API = {
   pkStart:       (b) => post('/api/pick/start', b),
   pkStatus:      () => fetch('/api/pick/status').then(r => r.json()),
   pkStop:        () => post('/api/pick/stop', {}),
+  pkReturn:      () => post('/api/pick/return', {}),
   flConfigGet:   () => fetch('/api/flow/config').then(r => r.json()),
   flConfigSet:   (b) => post('/api/flow/config', b),
   flCutterStatus: () => fetch('/api/flow/cutter/status').then(r => {
@@ -124,6 +125,19 @@ const API = {
   chPatrolStop:   () => post('/api/chassis/patrol/stop', {}),
   chPatrolStatus: () => fetch('/api/chassis/patrol/status').then(r => r.json()),
   chPatrolLogs:   () => fetch('/api/chassis/patrol/logs').then(r => r.json()),
+  // 底盘流水线协作
+  tuStatus:       () => fetch('/api/tour/status').then(r => r.json()),
+  tuConfigGet:    () => fetch('/api/tour/config').then(r => r.json()),
+  tuConfigSet:    (b) => post('/api/tour/config', b),
+  tuReadiness:    () => fetch('/api/tour/readiness').then(r => r.json()),
+  tuPoseRecord:   (which, arm) => post('/api/tour/pose/record', { which, arm }),
+  tuPosePlay:     (which, arm) => post('/api/tour/pose/play', { which, arm }),
+  tuPoseClear:    (which, arm) => post('/api/tour/pose/clear', { which, arm }),
+  tuStart:        (b) => post('/api/tour/start', b),
+  tuPause:        () => post('/api/tour/pause', {}),
+  tuTerminate:    () => post('/api/tour/terminate', {}),
+  tuResume:       (action) => post('/api/tour/resume', { action }),
+  tuLogs:         () => fetch('/api/tour/logs').then(r => r.json()),
 };
 
 async function post(url, body) {
@@ -189,6 +203,7 @@ document.querySelectorAll('.tab').forEach(t => {
     if (t.dataset.tab === 'chassis') refreshMap();
     if (t.dataset.tab === 'cart') { cartRefreshPose(true); refreshEffector(); }
     if (t.dataset.tab === 'cart-teach') ctRefreshCurrent();
+    if (t.dataset.tab === 'tour') tuRefresh();
   });
 });
 
@@ -1165,7 +1180,9 @@ async function pkRefreshCfg() {
     const c = r.config || {};
     document.getElementById('pkRole').value = c.cam_role || 'left';
     document.getElementById('pkConf').value = c.conf ?? 0.5;
-    document.getElementById('pkMotion').value = c.motion_mode || 'direct';
+    document.getElementById('pkMotion').value = c.motion_mode || 'corridor';
+    document.getElementById('pkReturn').value = c.return_mode || 'safe';
+    document.getElementById('pkPrecheck').checked = c.precheck_after_scan !== false;
     document.getElementById('pkPress').value = c.press_mm ?? 0;
     document.getElementById('pkHold').value = c.hold_s ?? 2;
     document.getElementById('pkVacuum').value = (c.vacuum || {}).mode || 'manual';
@@ -1188,6 +1205,8 @@ document.getElementById('pkSaveCfg').addEventListener('click', async () => {
     cam_role: document.getElementById('pkRole').value,
     conf: +document.getElementById('pkConf').value,
     motion_mode: document.getElementById('pkMotion').value,
+    return_mode: document.getElementById('pkReturn').value,
+    precheck_after_scan: document.getElementById('pkPrecheck').checked,
     press_mm: +document.getElementById('pkPress').value,
     hold_s: +document.getElementById('pkHold').value,
     vacuum: { mode: document.getElementById('pkVacuum').value },
@@ -1274,16 +1293,21 @@ function pkRenderRows(rows) {
     const tr = document.createElement('tr');
     const p = row.p_base || [];
     const mm = p.map(v => (v * 1000).toFixed(0));
+    const bad = row.reachable === false;
+    const state = row.reachable === true ? '✓'
+      : (bad ? `<span style="color:#e05a4a" title="${row.precheck_note || ''}">⚠ 预检不可达</span>` : '—');
     tr.innerHTML =
       `<td>#${row.order}</td><td>L${row.layer}</td><td>${row.cls}</td>` +
       `<td>${(row.conf ?? 0).toFixed(2)}</td><td>${row.z_mm ?? '-'}</td>` +
       `<td>(${mm[0]}, ${mm[1]}, ${mm[2]})</td>` +
+      `<td class="pk-state">${state}</td>` +
       `<td class="action">` +
       `<button class="pk-dry" data-n="${row.order}">干跑</button> ` +
       `<button class="pk-go primary" data-n="${row.order}">吸取</button></td>`;
     tr.querySelector('.pk-dry').addEventListener('click', () => pkStart(row.order, true));
     tr.querySelector('.pk-go').addEventListener('click', () => {
-      if (confirm(`实吸 #${row.order}?臂将移到袋上方并下降到位(先确认已干跑看过计划)`)) {
+      const warn = bad ? `\n⚠ 扫描后预检不可达: ${row.precheck_note || ''}(实跑会再规划一次,失败即原地停)` : '';
+      if (confirm(`实吸 #${row.order}?臂将移到袋上方并下降到位(先确认已干跑看过计划)${warn}`)) {
         pkStart(row.order, false);
       }
     });
@@ -1347,6 +1371,15 @@ function pkPollStatus() {
 document.getElementById('pkStop').addEventListener('click', async () => {
   try { await API.pkStop(); toast('已请求软停', 'success'); }
   catch (e) { toast('停止失败: ' + e.message, 'error'); }
+});
+
+document.getElementById('pkReturnBtn').addEventListener('click', async () => {
+  if (!confirm('从当前位一段笛卡尔直线回扫描位?(不是原路退回;臂若不在袋位,首次请低速观察)')) return;
+  try {
+    await API.pkReturn();
+    toast('回扫描位已开始', 'success');
+    pkPollStatus();
+  } catch (e) { toast('回扫描位失败: ' + e.message, 'error'); }
 });
 
 document.getElementById('pkTeachAlign').addEventListener('click', async () => {
@@ -1478,6 +1511,11 @@ document.getElementById('btnChDisc').addEventListener('click', async () => {
   stopChassisLoop();
 });
 document.getElementById('btnChCancel').addEventListener('click', async () => {
+  if (tuActive()) {   // 协作在跑/暂停: 整个协作暂停(裸取消只会让行驶停在半路)
+    try { const r = await API.tuPause(); toast(r.note || '已请求暂停协作', 'success'); }
+    catch (e) { toast('暂停协作失败: ' + e.message, 'error'); }
+    return;
+  }
   if (patrolRunning) {   // 巡逻在跑则整个停下(否则取消动作会被当成该段完成跳下一点)
     try { await API.chPatrolStop(); } catch {}
     toast('巡逻已停止', 'success');
@@ -2186,12 +2224,10 @@ document.getElementById('btnPoiImport').addEventListener('click', async () => {
 
 let chTimer = null;
 let chSlowTick = 0;
-let patrolTick = 0;
 const ACTION_STATUS = { 0: '新建', 1: '执行中', 2: '等待', 3: '暂停', 4: '结束' };
 function startChassisLoop() {
   stopChassisLoop();
   chSlowTick = 0;
-  patrolTick = 0;
   chTimer = setInterval(async () => {
     try {
       const p = await API.chPose();
@@ -2224,12 +2260,9 @@ function startChassisLoop() {
       document.getElementById('actionLine').textContent =
         `${name} ${ACTION_STATUS[st] ?? st ?? ''}`;
     }).catch(() => {});
-    // 巡逻状态(2s)
+    // 巡逻状态(2s;结束后 renderPatrolStatus 内会刷新日志列表)
     if (chSlowTick % 2 === 0)
       API.chPatrolStatus().then(renderPatrolStatus).catch(() => {});
-    // 巡逻状态(2s;结束后 renderPatrolStatus 内会刷新日志列表)
-    if (++patrolTick % 2 === 0)
-      API.patrolStatus().then(renderPatrolStatus).catch(() => {});
     if (++chSlowTick % 5 === 1) {
       API.chPower().then(p => {
         let s = `${p.batteryPercentage ?? '?'}%`;
@@ -2328,8 +2361,14 @@ function flRender(r) {
   if (g.max_corr_deg != null) document.getElementById('flMaxCorrDeg').value = g.max_corr_deg;
   document.getElementById('flIter').value = g.iterations;
   document.getElementById('flFrames').value = g.frames;
+  document.getElementById('flShareStartup').checked = !!g.share_startup;
+  document.getElementById('flRotProp').checked = g.rot_propagate !== false;
+  document.getElementById('flIgnoreY').checked = !!g.ignore_y;
+  document.getElementById('flRotAxis').value = g.rot_axis || 'any';
+  document.getElementById('flRotMin').value = g.rot_min_deg ?? 0.5;
   const la = r.config.arms.armleft.align, ra = r.config.arms.armright;
   document.getElementById('flEnL').checked = la.enabled !== false;
+  document.getElementById('flSkipPickL').checked = !!r.config.arms.armleft.skip_pick;
   document.getElementById('flEnR1').checked = ra.align.enabled !== false;
   document.getElementById('flEnR2').checked = ra.align2.enabled !== false;
   document.getElementById('flLMkType').value = la.marker.type;
@@ -2789,7 +2828,12 @@ document.getElementById('flSaveCfg').addEventListener('click', async () => {
               tol_yaw_deg: +document.getElementById('flTolYaw').value || 1,
               max_corr_deg: +document.getElementById('flMaxCorrDeg').value || 10,
               iterations: +document.getElementById('flIter').value,
-              frames: +document.getElementById('flFrames').value },
+              frames: +document.getElementById('flFrames').value,
+              share_startup: document.getElementById('flShareStartup').checked,
+              rot_propagate: document.getElementById('flRotProp').checked,
+              rot_axis: document.getElementById('flRotAxis').value,
+              rot_min_deg: +document.getElementById('flRotMin').value || 0.5,
+              ignore_y: document.getElementById('flIgnoreY').checked },
     });
     toast('闸门参数已存', 'success');
     flRefresh();
@@ -2809,6 +2853,16 @@ const flEnToggle = (arm, which, el, label) =>
 flEnToggle('armleft', 'align', document.getElementById('flEnL'), '左臂·中间件');
 flEnToggle('armright', 'align', document.getElementById('flEnR1'), '右臂·中间件');
 flEnToggle('armright', 'align2', document.getElementById('flEnR2'), '右臂·料仓');
+
+// 左臂跳过视觉吸取(只测 PBVS/放料位用;立即保存:只影响下一次启动的流水线)
+document.getElementById('flSkipPickL').addEventListener('change', async (e) => {
+  const el = e.target;
+  try {
+    await API.flConfigSet({ armleft: { skip_pick: el.checked } });
+    toast(`左臂视觉吸取已${el.checked ? '跳过(A1 到位后直接去 A2,仅用于测 PBVS/放料位)' : '恢复'}`, 'success');
+    flRefresh();
+  } catch (err) { el.checked = !el.checked; toast(err.message, 'error'); }
+});
 
 document.getElementById('flSaveMkL').addEventListener('click', async () => {
   try {
@@ -3169,6 +3223,610 @@ async function flPoll(force) {
 
 flRefresh();
 flPoll();      // 页面加载即拉一次(可能上次流水线还在跑)
+
+// ===== 底盘流水线协作(底盘到站 → 双臂到位姿态 → 流水线 → 双臂离开姿态 → 下一站) =====
+// 后端: tour.py(编排器) / tour_store.py(配置) / app.py 的 /api/tour/*;编排与互锁都在后端,
+// 浏览器关掉也继续跑。这里只做: 状态轮询渲染、路线/姿态/设置编辑、暂停点上的恢复按钮。
+const TU_STEPS = [['depart_pose', '出发姿态'], ['drive', '行驶'], ['arrive_check', '到位校验'],
+                  ['arrive_pose', '到位姿态'], ['flow', '流水线'], ['leave_pose', '离开姿态']];
+const TU_STEP_CN = { depart_pose: '出发姿态', drive: '行驶', arrive_check: '到位校验',
+                     arrive_pose: '到位姿态', flow: '流水线', leave_pose: '离开姿态' };
+const TU_STATE = { idle: '未运行', running: '运行中', paused: '已暂停', stopped: '已终止', done: '已完成' };
+const TU_ARM_PHASE = { ok: '到位', moving: '运动中', failed: '失败', stuck: '卡住未返回', '-': '-' };
+// 暂停点上的恢复动作(后端按暂停步骤给出可选子集): t=按钮文字 c=样式 q=点击前的确认
+const TU_ACTIONS = {
+  retry:          { t: '↻ 重试本步', c: '' },
+  retry_leg:      { t: '↻ 重新前往本站', c: '' },
+  force_continue: { t: '⚠ 忽略偏差继续', c: 'warn',
+                    q: '确认忽略到位偏差?\n双臂将在当前位置展开并启动流水线(请先目视确认安全)。' },
+  skip_station:   { t: '⏭ 跳过本站', c: 'warn',
+                    q: '跳过本站?\n跳过前请确认两臂已放料/断真空(流水线页裁剪卡 ⚡断电 / 夹爪松开)。' },
+  skip_pose:      { t: '⏭ 跳过姿态直接跑流水线', c: 'warn',
+                    q: '双臂不在到位姿态就直接启动流水线,确认?' },
+  rerun_flow:     { t: '↻ 重跑本站流水线', c: '' },
+  terminate:      { t: '■ 终止协作', c: 'danger',
+                    q: '终止协作?\n终止后双臂停在原位、交人工处理(流水线中会先软停)。' },
+};
+let tuCfg = null;          // /api/tour/config 的 config
+let tuLast = null;         // 最近一次 /api/tour/status
+let tuPois = [];
+let tuPolling = false;
+let tuLocked = null;
+const tuEl = (id) => document.getElementById(id);
+
+function tuActive() {
+  return !!(tuLast && (tuLast.state === 'running' || tuLast.state === 'paused'));
+}
+function tuRoute() { return (tuCfg && tuCfg.stations) || []; }
+function tuDur(s) {
+  s = Math.round(s || 0);
+  return s < 60 ? s + 's' : Math.floor(s / 60) + 'm' + String(s % 60).padStart(2, '0') + 's';
+}
+function tuBadge(id, cls, text) {
+  const el = tuEl(id);
+  el.className = 'badge ' + cls;
+  el.textContent = text;
+}
+function tuEsc(v) {
+  return String(v == null ? '' : v).replace(/[&<>"]/g,
+    c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+}
+// 协作运行/暂停期间配置只读(后端同样会拒);tu-bound = 列表首尾的排序按钮本来就禁用
+function tuLock(locked) {
+  tuLocked = locked;
+  document.querySelectorAll('#tab-tour .tu-lock').forEach(el => {
+    el.disabled = locked || el.classList.contains('tu-bound');
+  });
+}
+
+// ---- 状态渲染 ----
+function tuRenderStatus(s) {
+  const prev = tuLast ? tuLast.state : null;
+  tuLast = s;
+  const conn = s.conn || {};
+  tuBadge('tuRobot', conn.robot ? 'on' : 'off', conn.robot ? '已连接' : '未连接');
+  tuBadge('tuChassis', conn.chassis ? 'on' : 'off', conn.chassis ? '已连接' : '未连接');
+  const st = s.state || 'idle';
+  tuBadge('tuState', (st === 'running' || st === 'done') ? 'on' : (st === 'paused' ? 'warn' : 'off'),
+          TU_STATE[st] || st);
+  tuEl('tuFlowName').textContent = s.active_flow || '-';
+  tuEl('tuProgress').textContent = s.stations_n
+    ? `第 ${s.round || '-'}/${s.rounds || '∞'} 圈 · 第 ${s.idx || '-'}/${s.stations_n} 站`
+      + (s.station ? `「${s.station}」` : '') + ` · 已完成 ${s.stations_done} 站`
+    : '-';
+  const pausedHere = st === 'paused' && s.paused_step === s.step;
+  tuEl('tuStep').textContent = s.step
+    ? (TU_STEP_CN[s.step] || s.step) + (pausedHere ? '(已暂停)' : '')
+      + ((st === 'running' && s.step_elapsed_s != null) ? ` · ${tuDur(s.step_elapsed_s)}` : '')
+    : '-';
+  tuEl('tuElapsed').textContent = s.elapsed_s != null ? tuDur(s.elapsed_s) : '-';
+  const arms = s.arms || {};
+  const ap = a => TU_ARM_PHASE[arms[a]] || arms[a] || '-';
+  tuEl('tuArms').textContent = `左臂 ${ap('armleft')} · 右臂 ${ap('armright')}`;
+  const f = s.flow || {};
+  const fp = a => ((FL_PHASE_LABEL_NORMAL && FL_PHASE_LABEL_NORMAL[a]) || (FL_PHASE_LABEL_CUTTER && FL_PHASE_LABEL_CUTTER[a]) || a || '-');
+  tuEl('tuFlowBrief').textContent = (f.running || f.rounds_done || f.failed)
+    ? (f.running
+        ? `运行中 · 已完成 ${f.rounds_done} 轮 · 左 ${fp(f.arms && f.arms.armleft)} / 右 ${fp(f.arms && f.arms.armright)}`
+        : (f.failed ? `异常停线: ${f.failed}` : `已停 · 完成 ${f.rounds_done} 轮`))
+    : '-';
+  const marks = s.step_marks || {};
+  tuEl('tuTimeline').innerHTML = TU_STEPS.map(([k, cn]) => {
+    const m = marks[k];
+    const cls = 'tu-step' + (m ? ' ' + m : '') + ((st === 'paused' && s.paused_step === k) ? ' paused' : '');
+    return `<span class="${cls}">${cn}</span>`;
+  }).join('');
+  const active = st === 'running' || st === 'paused';
+  tuEl('tuStart').disabled = active;
+  tuEl('tuPause').disabled = st !== 'running';
+  tuEl('tuTerminate').disabled = !active;
+  const box = tuEl('tuPauseBox');
+  if (st === 'paused') {
+    box.style.display = '';
+    tuEl('tuPauseReason').textContent =
+      `⏸ ${s.paused_reason || ''}　[暂停于:${TU_STEP_CN[s.paused_step] || s.paused_step || '-'}]`;
+    const acts = tuEl('tuActions');
+    acts.innerHTML = '';
+    (s.resume_actions || []).forEach(a => {
+      const d = TU_ACTIONS[a];
+      if (!d) return;
+      const b = document.createElement('button');
+      b.textContent = d.t;
+      b.title = d.q || '';
+      if (d.c) b.className = d.c;
+      b.addEventListener('click', () => tuResume(a));
+      acts.appendChild(b);
+    });
+  } else {
+    box.style.display = 'none';
+  }
+  if (typeof flLogBox === 'function') flLogBox('tuLog', s.log || []);
+  tuRenderLive(s.recent || []);
+  if (tuLocked !== active) tuLock(active);
+  if (prev && prev !== st && st !== 'running') {
+    toast(`协作:${TU_STATE[st] || st}`, st === 'paused' ? 'error' : (st === 'done' ? 'success' : ''));
+  }
+}
+
+function tuRenderLive(rows) {
+  const box = tuEl('tuLive');
+  if (!rows.length) { box.innerHTML = '<p class="tu-note">暂无记录</p>'; return; }
+  const cls = r => (r['结果'] === '完成' ? 'ok' : ((r['结果'] === '暂停' || r['结果'] === '恢复') ? '' : 'bad'));
+  box.innerHTML = '<table><tr><th>时间</th><th>圈</th><th>#</th><th>点位</th><th>阶段</th>'
+    + '<th>耗时</th><th>结果</th><th>备注</th></tr>'
+    + rows.slice(-14).reverse().map(r =>
+      `<tr><td>${tuEsc(r['时间'])}</td><td>${tuEsc(r['圈'])}</td><td>${tuEsc(r['序号'])}</td>`
+      + `<td>${tuEsc(r['点位'])}</td><td>${tuEsc(r['阶段'])}</td><td>${tuEsc(r['耗时s'])}</td>`
+      + `<td class="${cls(r)}">${tuEsc(r['结果'])}</td><td class="n">${tuEsc(r['备注'])}</td></tr>`).join('')
+    + '</table>';
+}
+
+// ---- 配置: 读取/渲染/保存 ----
+async function tuLoadConfig() {
+  try {
+    const d = await API.tuConfigGet();
+    tuCfg = d.config;
+    tuFillSettings();
+    tuRenderFlows(d.flows || {});
+    tuRenderRoute();
+    tuRenderPoses();
+    tuRenderStaticReady(d.readiness);
+    return true;
+  } catch (e) {
+    toast('读取协作配置失败: ' + e.message, 'error');
+    return false;
+  }
+}
+async function tuSave(patch) {
+  try {
+    const d = await API.tuConfigSet(patch);
+    tuCfg = d.config;
+    tuRenderRoute();
+    tuRenderPoses();
+    tuRenderStaticReady(d.readiness);
+    return true;
+  } catch (e) {
+    toast('保存失败: ' + e.message, 'error');
+    tuLoadConfig();
+    return false;
+  }
+}
+function tuFillSettings() {
+  const S = tuCfg.settings;
+  tuEl('tuRounds').value = S.rounds;
+  tuEl('tuFlowRounds').value = S.flow_rounds;
+  tuEl('tuArmOrder').value = S.arm_order;
+  tuEl('tuLegTimeout').value = S.leg_timeout_s;
+  tuEl('tuArriveTol').value = Math.round(S.arrive_tol_m * 100);
+  tuEl('tuArriveTolDeg').value = S.arrive_tol_deg;
+  tuEl('tuArriveRetries').value = S.arrive_retries;
+  // 沿轨模式/速度比例: 与 🚗底盘页同一份记忆(那两个下拉在页面加载时已按记忆填好)
+  const nav = tuEl('chNavMode'), spd = tuEl('chSpeedRatio');
+  tuEl('tuNavMode').value = nav ? nav.value : String(S.nav_mode);
+  tuEl('tuSpeedRatio').value = spd ? spd.value : String(S.speed_ratio);
+}
+function tuSettingsFromForm() {
+  return {
+    rounds: parseInt(tuEl('tuRounds').value, 10),
+    flow_rounds: parseInt(tuEl('tuFlowRounds').value, 10),
+    arm_order: tuEl('tuArmOrder').value,
+    nav_mode: parseInt(tuEl('tuNavMode').value, 10) || 0,
+    speed_ratio: parseFloat(tuEl('tuSpeedRatio').value) || 1,
+    leg_timeout_s: parseInt(tuEl('tuLegTimeout').value, 10),
+    arrive_tol_m: (parseFloat(tuEl('tuArriveTol').value) || 5) / 100,
+    arrive_tol_deg: parseFloat(tuEl('tuArriveTolDeg').value),
+    arrive_retries: parseInt(tuEl('tuArriveRetries').value, 10),
+  };
+}
+function tuSettingsChanged() {
+  if (!tuCfg || tuActive()) return;
+  tuSave({ settings: tuSettingsFromForm() });
+  // 同步到底盘页的记忆与下拉,两边保持一致
+  const nav = tuEl('chNavMode'), spd = tuEl('chSpeedRatio');
+  localStorage.setItem('chNavMode', tuEl('tuNavMode').value);
+  localStorage.setItem('chSpeedRatio', tuEl('tuSpeedRatio').value);
+  if (nav) nav.value = tuEl('tuNavMode').value;
+  if (spd) spd.value = tuEl('tuSpeedRatio').value;
+}
+
+// ---- 路线 ----
+function tuRenderRoute() {
+  const box = tuEl('tuRoute');
+  box.innerHTML = '';
+  const st = tuRoute();
+  if (!st.length) {
+    box.innerHTML = '<p class="tu-note">路线为空:从上方把星标入队,或点「恢复默认路线」。</p>';
+    tuLock(tuActive());
+    return;
+  }
+  const cur = tuActive() ? (tuLast.idx || 0) : 0;
+  const tbl = document.createElement('table');
+  tbl.className = 'tu-route';
+  const head = tbl.createTHead().insertRow();
+  ['#', '点位', '坐标 / 朝向', '跑流水线', '到点转向', '排序'].forEach(h => {
+    const th = document.createElement('th');
+    th.textContent = h;
+    head.appendChild(th);
+  });
+  const body = tbl.createTBody();
+  st.forEach((s, i) => {
+    const tr = body.insertRow();
+    if (i + 1 === cur) tr.className = 'tu-cur';
+    tr.insertCell().textContent = String(i + 1);
+    tr.insertCell().textContent = s.name;
+    const c = tr.insertCell();
+    c.className = 'c';
+    c.textContent = `${(+s.x).toFixed(2)}, ${(+s.y).toFixed(2)}`
+      + (s.yaw != null ? ` ↣ ${Math.round(s.yaw * 180 / Math.PI)}°` : '');
+    const mkChk = (key, title) => {
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = !!s[key];
+      cb.className = 'tu-lock';
+      cb.title = title;
+      cb.addEventListener('change', () => { s[key] = cb.checked; tuSave({ stations: st }); });
+      tr.insertCell().appendChild(cb);
+    };
+    mkChk('work', '到站后是否跑流水线(只停靠的站不勾)');
+    mkChk('turn', '到点是否转到星标记录的朝向');
+    const ops = tr.insertCell();
+    const mk = (txt, bound, fn, title) => {
+      const b = document.createElement('button');
+      b.textContent = txt;
+      b.className = 'tu-lock' + (bound ? ' tu-bound' : '');
+      if (bound) b.disabled = true;
+      if (title) b.title = title;
+      b.addEventListener('click', fn);
+      ops.appendChild(b);
+    };
+    mk('▲', i === 0, () => { [st[i - 1], st[i]] = [st[i], st[i - 1]]; tuSave({ stations: st }); });
+    mk('▼', i === st.length - 1, () => { [st[i + 1], st[i]] = [st[i], st[i + 1]]; tuSave({ stations: st }); });
+    mk('✖', false, () => { st.splice(i, 1); tuSave({ stations: st }); }, '从路线移除(不删星标)');
+  });
+  box.appendChild(tbl);
+  tuLock(tuActive());
+}
+function tuPoiName(p) {
+  return String(((p.metadata || {}).display_name) || p.id || '').trim();
+}
+// 拉星标列表并重建下拉框。keepSel=true 时保留原来选中的星标 —— 重建会把选中
+// 重置回第一项;星标被编辑后 id 会变(编辑=删旧建新),所以按名字对。
+async function tuLoadPois(keepSel) {
+  const sel = tuEl('tuPoiSel');
+  const prev = keepSel && sel.selectedOptions[0] ? (sel.selectedOptions[0].dataset.name || '') : '';
+  try {
+    const d = await API.chPois();
+    tuPois = Array.isArray(d.pois) ? d.pois : [];
+  } catch { tuPois = []; }
+  sel.innerHTML = '';
+  if (!tuPois.length) {
+    sel.innerHTML = '<option value="">(底盘未连接,或底盘上没有星标)</option>';
+    return tuPois;
+  }
+  tuPois.forEach(p => {
+    const o = document.createElement('option');
+    const pose = p.pose || {};
+    const name = tuPoiName(p);
+    o.value = p.id;
+    o.dataset.name = name;
+    o.textContent = `${name}  (${fmt(pose.x, 2)}, ${fmt(pose.y, 2)})`;
+    if (prev && name === prev) o.selected = true;
+    sel.appendChild(o);
+  });
+  return tuPois;
+}
+async function tuRouteAddPoi() {
+  const sel = tuEl('tuPoiSel');
+  const picked = sel.selectedOptions[0];
+  if (!picked || !picked.value) {
+    // 下拉还是占位项: 多半是底盘刚连上、列表没刷新 —— 补刷一次再让用户选
+    const fresh = await tuLoadPois();
+    toast(fresh.length ? '星标列表已刷新,请在下拉里选一个星标再入队'
+                       : '没有可入队的星标(先连接底盘)', 'error');
+    return;
+  }
+  // 先记下选中的是谁,再去刷新列表(拿最新坐标)。刷新会重建下拉框、把选中重置回
+  // 第一项(000)—— 刷完再读就永远入队第一个星标。
+  const name = picked.dataset.name || '';
+  const pois = await tuLoadPois(true);
+  const p = pois.find(x => x.id === picked.value) || pois.find(x => tuPoiName(x) === name);
+  if (!p) { toast(`星标「${name}」已不存在(列表已刷新)`, 'error'); return; }
+  const pose = p.pose || {};
+  const st = tuRoute();
+  st.push({ name: tuPoiName(p), x: +pose.x, y: +pose.y,
+            yaw: pose.yaw != null ? +pose.yaw : null, turn: true, work: true, source: 'poi' });
+  tuSave({ stations: st });
+}
+function tuRouteAddPose() {
+  if (!chLastPose || typeof chLastPose.x !== 'number') {
+    toast('还没有底盘位姿数据(先连接底盘)', 'error');
+    return;
+  }
+  const st = tuRoute();
+  st.push({ name: `位姿${st.filter(s => s.source === 'pose').length + 1}`,
+            x: +chLastPose.x.toFixed(3), y: +chLastPose.y.toFixed(3),
+            yaw: +chLastPose.yaw.toFixed(3), turn: true, work: true, source: 'pose' });
+  tuSave({ stations: st });
+}
+// 默认路线: 名字是数字的星标按数值排序 —— 0 号只停靠(开头一次、结尾一次),其余都跑流水线
+function tuDefaultRoute(pois) {
+  const named = pois.map(p => ({ name: tuPoiName(p), pose: p.pose || {} }))
+    .filter(o => /^\d{1,3}$/.test(o.name))
+    .sort((a, b) => parseInt(a.name, 10) - parseInt(b.name, 10));
+  if (!named.length) return null;
+  const zero = named.find(o => parseInt(o.name, 10) === 0);
+  const mk = (o, work) => ({ name: o.name, x: +o.pose.x, y: +o.pose.y,
+                             yaw: o.pose.yaw != null ? +o.pose.yaw : null,
+                             turn: true, work, source: 'poi' });
+  const route = [];
+  if (zero) route.push(mk(zero, false));
+  named.filter(o => parseInt(o.name, 10) !== 0).forEach(o => route.push(mk(o, true)));
+  if (zero) route.push(mk(zero, false));
+  return route;
+}
+async function tuRouteDefault() {
+  const pois = await tuLoadPois();
+  const route = tuDefaultRoute(pois);
+  if (!route) { toast('底盘上没有名字是数字的星标(0~5),无法生成默认路线', 'error'); return; }
+  if (tuRoute().length && !confirm('用默认路线(0→1…5→0)覆盖当前路线?')) return;
+  tuSave({ stations: route });
+  toast(`已生成默认路线: ${route.map(s => s.name).join('→')}`, 'success');
+}
+
+// ---- 姿态 ----
+function tuRenderPoses() {
+  const g = tuEl('tuPoseGrid');
+  g.innerHTML = '';
+  const poses = (tuCfg && tuCfg.poses) || {};
+  [['arrive', '到位姿态', '到站后、流水线开工前'], ['leave', '离开姿态', '流水线完成后、行驶前']]
+    .forEach(([which, wl, desc]) => {
+      [['armleft', '左臂'], ['armright', '右臂']].forEach(([arm, al]) => {
+        const p = (poses[which] || {})[arm];
+        const cell = document.createElement('div');
+        cell.className = 'tu-pose' + (p ? '' : ' empty');
+        const title = document.createElement('div');
+        title.className = 'title';
+        title.textContent = `${wl} · ${al}`;
+        const sub = document.createElement('span');
+        sub.className = 'muted';
+        sub.style.marginLeft = '6px';
+        sub.textContent = desc;
+        title.appendChild(sub);
+        const info = document.createElement('div');
+        info.className = 'muted tu-joints';
+        info.textContent = p
+          ? `${p.created || ''} · 关节° ${p.joints_deg.map(v => (+v).toFixed(1)).join(', ')}`
+          : '未记录';
+        const row = document.createElement('div');
+        row.className = 'row';
+        const mk = (txt, tip, fn) => {
+          const b = document.createElement('button');
+          b.textContent = txt;
+          b.title = tip;
+          b.className = 'tu-lock';
+          b.addEventListener('click', fn);
+          row.appendChild(b);
+        };
+        mk('📌 记录当前位', `把${al}当前关节位记为「${wl}」`, () => tuPoseRecord(which, arm, `${wl}·${al}`));
+        mk('▶ 试走', `${al}现在走到「${wl}」(顶栏速度)`, () => tuPosePlay(which, arm, `${wl}·${al}`));
+        mk('✕', '清除', () => tuPoseClear(which, arm, `${wl}·${al}`));
+        cell.appendChild(title);
+        cell.appendChild(info);
+        cell.appendChild(row);
+        g.appendChild(cell);
+      });
+    });
+  tuLock(tuActive());
+}
+async function tuPoseRecord(which, arm, label) {
+  if (((tuCfg.poses[which] || {})[arm]) && !confirm(`覆盖已记录的「${label}」?`)) return;
+  try {
+    const d = await API.tuPoseRecord(which, arm);
+    tuCfg.poses = d.poses;
+    tuRenderPoses();
+    toast(`已记录 ${label}`, 'success');
+  } catch (e) { toast('记录失败: ' + e.message, 'error'); }
+}
+async function tuPosePlay(which, arm, label) {
+  const [wl, al] = label.split('·');
+  if (!confirm(`${al}将走到「${wl}」(顶栏速度)。确认?`)) return;
+  toast(`${label} 试走中…`);
+  try {
+    const r = await API.tuPosePlay(which, arm);
+    toast(`${label} ${r.skipped ? '已在位' : '已到位'}(关节差 ${r.err_deg}°,${r.seconds}s)`, 'success');
+  } catch (e) { toast('试走失败: ' + e.message, 'error'); }
+}
+async function tuPoseClear(which, arm, label) {
+  if (!confirm(`清除「${label}」?`)) return;
+  try {
+    const d = await API.tuPoseClear(which, arm);
+    tuCfg.poses = d.poses;
+    tuRenderPoses();
+  } catch (e) { toast('清除失败: ' + e.message, 'error'); }
+}
+
+// ---- 流水线方案 / 前置检查 ----
+function tuRenderFlows(fl) {
+  const sel = tuEl('tuFlowSel');
+  sel.innerHTML = '';
+  (fl.list || []).forEach(f => {
+    const n = typeof f === 'string' ? f : f.name;
+    const o = document.createElement('option');
+    o.value = n;
+    o.textContent = n;
+    if (n === fl.active) o.selected = true;
+    sel.appendChild(o);
+  });
+}
+async function tuFlowSwitch() {
+  const name = tuEl('tuFlowSel').value;
+  if (!name) return;
+  if (!confirm(`把激活的流水线方案切到「${name}」?\n(协作的所有站点都会跑它;流水线页同步切换)`)) {
+    tuLoadConfig();
+    return;
+  }
+  try {
+    const d = await API.flFlowSwitch(name);
+    if (typeof flRender === 'function') flRender(d);      // 流水线页同步刷新
+    toast(`已切换到「${name}」`, 'success');
+  } catch (e) { toast('切换失败: ' + e.message, 'error'); }
+  tuLoadConfig();
+}
+// rd = {ok, missing[], warnings[]}: 页面加载时是静态项,点启动前是在线全量
+function tuRenderStaticReady(rd) {
+  const box = tuEl('tuFlowReady');
+  box.innerHTML = '';
+  if (rd && rd.ok) {
+    const p = document.createElement('div');
+    p.className = 'muted';
+    p.textContent = '✔ 配置齐全(点「启动协作」时会再做一次在线检查: 连接/空闲/关节反馈/流水线前置)';
+    box.appendChild(p);
+  }
+  (rd && rd.missing || []).forEach(m => {
+    const d = document.createElement('div');
+    d.className = 'tu-miss';
+    d.textContent = '⛔ ' + m;
+    box.appendChild(d);
+  });
+  (rd && rd.warnings || []).forEach(w => {
+    const d = document.createElement('div');
+    d.className = 'tu-warn';
+    d.textContent = '⚠ ' + w;
+    box.appendChild(d);
+  });
+}
+async function tuLoadReadiness() {
+  let rd;
+  try { rd = await API.tuReadiness(); } catch (e) { return; }
+  if (rd.flow) tuRenderFlows(rd.flow);
+  tuRenderStaticReady(rd.tour);
+}
+
+// ---- 启停 ----
+async function tuStart() {
+  if (!tuCfg) return;
+  const st = tuRoute();
+  if (!st.length) { toast('路线为空', 'error'); return; }
+  let rd;
+  toast('前置检查中…');
+  try { rd = await API.tuReadiness(); } catch (e) { toast('前置检查失败: ' + e.message, 'error'); return; }
+  tuRenderStaticReady(rd.tour);
+  if (!rd.tour.ok) {
+    toast('前置检查未通过: ' + rd.tour.missing[0], 'error');
+    tuEl('tuFlowReady').scrollIntoView({ behavior: 'smooth', block: 'center' });
+    return;
+  }
+  const S = tuCfg.settings;
+  const opt = id => tuEl(id).selectedOptions[0].textContent.trim();
+  const lines = [
+    `路线: ${st.map(s => s.name + (s.work ? '' : '(停靠)')).join(' → ')}`,
+    `圈数 ${S.rounds || '∞'} · 每站流水线 ${S.flow_rounds} 轮 · 方案「${(rd.flow && rd.flow.active) || '-'}」`,
+    `导航: ${opt('tuNavMode')} / ${opt('tuSpeedRatio')}`,
+    ...rd.tour.warnings.map(w => '⚠ ' + w),
+    '',
+    '双臂会先摆到离开姿态(不在位时),然后出发。确认启动?',
+  ];
+  if (!confirm(lines.join('\n'))) return;
+  try {
+    await API.tuStart({ nav_mode: parseInt(tuEl('tuNavMode').value, 10) || 0,
+                        speed_ratio: parseFloat(tuEl('tuSpeedRatio').value) || 1 });
+    toast('协作已启动', 'success');
+  } catch (e) { toast('启动失败: ' + e.message, 'error'); }
+  tuPoll(true);
+}
+async function tuResume(action) {
+  const d = TU_ACTIONS[action];
+  if (d && d.q && !confirm(d.q)) return;
+  try {
+    // 暂停面板里的「终止」直接走终止接口(与上方的 ■终止 按钮同一条路),
+    // 不经"恢复动作"接口 —— 终止不是恢复
+    const r = (action === 'terminate') ? await API.tuTerminate() : await API.tuResume(action);
+    toast(r.note || ('已提交: ' + (d ? d.t : action)), 'success');
+  } catch (e) { toast('操作被拒绝: ' + e.message, 'error'); }
+  tuPoll(true);
+}
+function tuChassisConnect() {
+  // 复用 🚗底盘页的连接逻辑(状态徽标/地图/轮询都在那边),沿用那边记住的 IP/端口
+  const host = tuEl('chassisHost'), port = tuEl('chassisPort');
+  const h = localStorage.getItem('chassisHost'), p = localStorage.getItem('chassisPort');
+  if (h) host.value = h;
+  if (p) port.value = p;
+  tuEl('btnChConn').click();
+  setTimeout(() => { tuPoll(true); tuLoadPois(); }, 900);
+}
+
+// ---- 轮询 / 日志 ----
+async function tuPoll() {
+  if (tuPolling) return;                  // 协作在跑/暂停时每秒刷,停后多刷 3 拍收尾
+  tuPolling = true;
+  let idle = 0;
+  try {
+    while (true) {
+      let s = null;
+      try { s = await API.tuStatus(); } catch {}
+      if (s) tuRenderStatus(s);
+      if (tuActive()) idle = 0; else if (++idle > 2) break;
+      await new Promise(res => setTimeout(res, 1000));
+    }
+  } finally { tuPolling = false; }
+}
+async function tuLoadLogs() {
+  let d;
+  try { d = await API.tuLogs(); } catch { return; }
+  const files = d.files || [];
+  tuEl('tuLogs').innerHTML = files.length
+    ? files.map(f => `<div><a href="/api/tour/logs/download?file=${encodeURIComponent(f.name)}" download>${f.name}</a> <span class="muted">${f.mtime} · ${f.size}B</span></div>`).join('')
+    : '<p class="tu-note">暂无日志文件</p>';
+}
+function tuRefresh() {
+  tuLoadConfig();
+  tuLoadPois();
+  tuLoadReadiness();
+  tuPoll();
+}
+async function tuInit() {
+  if (!await tuLoadConfig()) { tuPoll(); return; }
+  if (!tuRoute().length) {                // 首次使用: 按星标 0~5 生成默认路线
+    const route = tuDefaultRoute(await tuLoadPois());
+    if (route && route.some(s => s.work)) {
+      await tuSave({ stations: route });
+      toast('路线为空,已按星标生成默认路线 0→1→2→3→4→5→0(可调整)', 'success');
+    }
+  }
+  tuLoadReadiness();
+  tuPoll();
+}
+
+tuEl('tuStart').addEventListener('click', tuStart);
+tuEl('tuPause').addEventListener('click', async () => {
+  try { const r = await API.tuPause(); toast(r.note || '已请求暂停', 'success'); }
+  catch (e) { toast('暂停失败: ' + e.message, 'error'); }
+  tuPoll();
+});
+tuEl('tuTerminate').addEventListener('click', async () => {
+  if (!confirm(TU_ACTIONS.terminate.q)) return;
+  try { const r = await API.tuTerminate(); toast(r.note || '已请求终止', 'success'); }
+  catch (e) { toast('终止失败: ' + e.message, 'error'); }
+  tuPoll();
+});
+tuEl('tuChassisConnect').addEventListener('click', tuChassisConnect);
+tuEl('tuRouteAddPoi').addEventListener('click', tuRouteAddPoi);
+tuEl('tuRouteAddPose').addEventListener('click', tuRouteAddPose);
+tuEl('tuRouteDefault').addEventListener('click', tuRouteDefault);
+tuEl('tuFlowSel').addEventListener('change', tuFlowSwitch);
+tuEl('tuOpenFlow').addEventListener('click', () => {
+  const t = document.querySelector('.tab[data-tab="flow"]');
+  if (t) t.click();
+});
+tuEl('tuRefreshLogs').addEventListener('click', tuLoadLogs);
+['tuRounds', 'tuFlowRounds', 'tuArmOrder', 'tuLegTimeout', 'tuArriveTol',
+ 'tuArriveTolDeg', 'tuArriveRetries', 'tuNavMode', 'tuSpeedRatio']
+  .forEach(id => tuEl(id).addEventListener('change', tuSettingsChanged));
+{
+  const det = tuEl('tuLogs').closest('details');       // 展开日志详情时拉一次列表
+  if (det) det.addEventListener('toggle', () => { if (det.open) tuLoadLogs(); });
+}
+tuInit();
 
 // ===== 启动 =====
 API.health().then(h => {
