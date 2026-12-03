@@ -49,31 +49,41 @@ DEFAULTS: dict = {
               "leave": {"armleft": None, "armright": None}},
     "settings": {
         "rounds": 1,              # 圈数(0 = 无限循环)
-        "flow_rounds": 1,         # 每站流水线跑几轮
+        "flow_rounds": 1,         # 每站流水线跑几轮(0 = 只到位不跑流水线,所有站只停靠)
         "arm_order": "both",      # both 同时 / left_first 先左后右 / right_first
         "nav_mode": 0,            # 0 自动规划 / 1 沿轨停等 / 2 沿轨绕行 / 3 沿轨+忽略动障
         "speed_ratio": 1.0,       # 导航速度比例 0.1~1
+        "slowdown": False,        # 到点减速:离站 slow_dist 内把全局速度压到 slow_speed
+        "slow_dist": 0.5,         # 开始减速的离站距离(米)
+        "slow_speed": 0.2,        # 末段速度(m/s)
         "leg_timeout_s": 300,     # 单段行驶超时
         "arrive_tol_m": 0.05,     # 到位位置容差(米)
         "arrive_tol_deg": 5.0,    # 到位朝向容差(要求转向的站)
         "arrive_retries": 1,      # 到位偏差时自动重新前往的次数
         "pose_tol_deg": 1.5,      # 姿态到位判据(最大关节差)
         "pose_timeout_s": 60,     # 单臂摆姿态超时
+        "reloc_station": "",      # 到站自动重定位的站名(空=不启用);行驶完先纠偏再做到位校验
+        "reloc_half_m": 2.0,      # 可信区域半边长(米),以该站坐标为中心;0=全图
+        "reloc_timeout_s": 20,    # 重定位超时(秒):底盘做不成时会一直挂着,到时由 webapp 取消
     },
 }
 
 # settings 数值项: (下限, 上限, 是否整数)
 _SPEC = {
     "rounds": (0, 999, True),
-    "flow_rounds": (1, 99, True),
+    "flow_rounds": (0, 99, True),
     "nav_mode": (0, 3, True),
     "speed_ratio": (0.1, 1.0, False),
+    "slow_dist": (0.05, 3.0, False),
+    "slow_speed": (0.05, 1.0, False),
     "leg_timeout_s": (10, 3600, True),
     "arrive_tol_m": (0.01, 0.5, False),
     "arrive_tol_deg": (0.5, 90.0, False),
     "arrive_retries": (0, 3, True),
     "pose_tol_deg": (0.3, 10.0, False),
     "pose_timeout_s": (5, 300, True),
+    "reloc_half_m": (0.0, 10.0, False),
+    "reloc_timeout_s": (5, 120, True),
 }
 
 _LOCK = threading.Lock()
@@ -140,6 +150,12 @@ def clean_settings(raw, base: dict | None = None) -> dict:
     for k, v in raw.items():
         if k == "arm_order":
             out[k] = _enum(v, ARM_ORDERS, "arm_order")
+        elif k == "slowdown":
+            out[k] = _bool(v, "slowdown")
+        elif k == "reloc_station":                 # 站名:字符串,空=不启用(须是路线里的站)
+            if not isinstance(v, str):
+                raise ValueError("reloc_station 须为字符串(站名),空=不启用")
+            out[k] = v.strip()[:32]
         elif k in _SPEC:
             lo, hi, integer = _SPEC[k]
             out[k] = _num(v, lo, hi, k, integer)
@@ -342,18 +358,32 @@ def refresh_poi_coords(stations, pois) -> tuple:
     return out, notes
 
 
+def stop_only(settings: dict) -> bool:
+    """「每站流水线轮次」= 0: 只到位不跑流水线(所有站都只停靠,双臂保持收好)。"""
+    return int((settings or {}).get("flow_rounds", 1) or 0) <= 0
+
+
 def readiness(cfg: dict | None = None) -> dict:
     """静态前置(不碰硬件): 缺项 missing 阻断启动,warnings 仅提示。"""
     cfg = cfg or load_config()
     missing, warnings = [], []
+    just_stop = stop_only(cfg["settings"])
     if not cfg["stations"]:
         missing.append("路线为空(从星标入队,或点「恢复默认路线」)")
-    if not any(s["work"] for s in cfg["stations"]):
+    if not just_stop and not any(s["work"] for s in cfg["stations"]):
         missing.append("路线里没有勾选「跑流水线」的站")
-    for w in WHICHES:
+    # 离开姿态任何时候都要有(每次行驶前靠它判断臂已收好);
+    # 到位姿态只有真跑流水线时才用得上 —— 只到位模式不要求
+    for a in ARMS:
+        if not pose_ok(cfg["poses"]["leave"][a]):
+            missing.append(f"未记录{WHICH_CN['leave']}·{ARM_CN[a]}")
+    if not just_stop:
         for a in ARMS:
-            if not pose_ok(cfg["poses"][w][a]):
-                missing.append(f"未记录{WHICH_CN[w]}·{ARM_CN[a]}")
+            if not pose_ok(cfg["poses"]["arrive"][a]):
+                missing.append(f"未记录{WHICH_CN['arrive']}·{ARM_CN[a]}")
+    if just_stop:
+        warnings.append("每站流水线轮次 = 0: 只到位不跑流水线(所有站只停靠,"
+                        "双臂保持收好,各站的「跑流水线」勾选暂不起作用)")
     if cfg["settings"]["rounds"] == 0:
         warnings.append("圈数为 0 = 无限循环(需人工 ■终止)")
     return {"ok": not missing, "missing": missing, "warnings": warnings}

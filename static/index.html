@@ -613,6 +613,7 @@
           <label>修正步数 <input id="flIter" type="number" min="1" max="4" step="1" value="2" size="2" /></label>
           <label>测帧中值 <input id="flFrames" type="number" min="1" max="5" step="1" value="3" size="2" /></label>
           <label title="『启动测一次』模式下:右臂启动PBVS 定标出的 Δ(含码转)按两臂基座关系换算(x 同号、y/z 取反)后,同时应用到左臂全部路点;左臂首轮先等右臂量完再动,自身闸门跳过。只在裁剪方案的双臂整线生效;右臂未定标时左臂按自身 PBVS 配置处理。随本卡保存,按方案独立"><input type="checkbox" id="flShareStartup" /> 左臂沿用右臂启动误差</label>
+          <label title="『启动测一次』模式下:双臂整线启动时,左臂(连裁剪机构的回零/降中间点)等右臂启动PBVS 校准完全部收尾后才开始动作 —— 左臂与机构的大动作会经机体传振,扰动右臂在观察位的测码定标。只影响首轮:冷启动多等一次校准(约10s),稳态节拍不变。右臂不做启动PBVS(停用/无参考)时左臂照常立即开跑。随本卡保存,按方案独立"><input type="checkbox" id="flLeftWaitCal" /> 校准期间左臂不动</label>
           <label title="启动测一次模式:勾选=把实测的码姿态变化当真转角,定标时把该臂全部路点姿态一并转过去(整机挪动带角度的场景);取消=只按实测平移量定标,码姿态读数不参与、也不会因它停线。小码远距时码的倾斜姿态噪声有好几度,只测平移请取消。随本卡保存,按方案独立"><input type="checkbox" id="flRotProp" checked /> 定标连带码旋转</label>
           <label title="传播旋转轴(『定标连带码旋转』勾选时生效):任意轴=完整实测姿态变化;只留 Rx/Ry/Rz=只保留绕该基座轴的转角,其余轴的读数不传播也不停线。臂基座系里 y 是上下高度轴:绕 Y=整机停歪的朝向(最稳),绕 X/Z 是倾斜噪声">
             传播旋转轴
@@ -644,7 +645,9 @@
           勾『跳过视觉吸取』=左臂 A1 到位后不吸取,直接去 A2(只看放料位)。
           <b>经典流程(流水线1/2)</b>:每轮到观察位各测各的。
           观察位: 左臂 = 流水线3 的 <b>A2 点2(放料区)</b>/经典 A1 末点(中间件);
-          右臂 = 流水线3 的 <b>B2 点1(取料就位位)</b>/经典 B1 末点(中间件)。
+          右臂 = 流水线3 的<b>独立记录位</b>(下方「📍 记录观察位」存的位,默认 B5点1 初始位 ——
+          启动第一步先回它测一次,定标后才就位 B2 点1 等 FILLED;未记录则回退 <b>B2 点1</b>:
+          先就位、到位再测)/经典 B1 末点(中间件)。
           记录参考 = 手动把该臂移到观察位(码在画面中央)再点"记录"。</p>
         <h4 id="flPBVSLTitle">🦾 左臂 PBVS</h4>
         <div class="row">
@@ -890,10 +893,18 @@
           <div class="card">
             <h3>定位与地图</h3>
             <button id="btnChRelocalize" class="primary">🔄 自动重定位</button>
+            <label>方式
+              <select id="chRelocMode" title="旋转重定位 = 原地转动扫描找回位置(默认);静止重定位 = 原地不动,用当前激光重新匹配地图(周围空间不够转时用)">
+                <option value="rotate">原地旋转</option>
+                <option value="still">静止不动</option>
+              </select></label>
+            <label>超时
+              <input id="chRelocTimeout" type="number" min="5" max="120" step="5" value="30" style="width:4em" title="超过这个时间还没找回定位,按失败结束" /> s</label>
+            <div id="chRelocLine" style="margin:6px 0 8px;color:#9cf">自动重定位后在这里显示结果(成败、定位质量前后对比、位置修正量)</div>
             <button id="btnChMapSave">💾 保存地图(stcm)</button>
             <button id="btnChMapReload">📂 重载地图(stcm)</button>
             <button id="btnChMapMode">🗺 建图模式: 关</button>
-            <p class="hint">自动重定位 = 底盘原地旋转扫描重建定位;保存/重载操作设备内置 stcm(RoboStudio 建的图与禁止区域都存在里面),不影响手动 📍 重定位;建图模式开启后移动会持续更新地图(重扫场地图用,完成后记得保存 stcm)</p>
+            <p class="hint">自动重定位 = 底盘自己找回定位(旋转会动车,先收好双臂);定位丢失/漂移时用。保存/重载操作设备内置 stcm(RoboStudio 建的图与禁止区域都存在里面),不影响手动 📍 重定位;建图模式开启后移动会持续更新地图(重扫场地图用,完成后记得保存 stcm)</p>
           </div>
           <div class="card">
             <h3>点位(星标)</h3>
@@ -937,6 +948,11 @@
                 <option value="0.15">速度 15%</option>
               </select>
               <label style="font-size:12px"><input type="checkbox" id="chUpNoYaw"> <b>up*</b> 不带朝向</label>
+            </div>
+            <div class="poi-row" title="离目标点进入减速距离后,把底盘全局速度上限压到末段速度;动作结束(成败/停止/超时)自动恢复。改的是全局系统参数,压速期间&ldquo;设置速度&rdquo;会被暂时拒绝">
+              <label style="font-size:12px"><input type="checkbox" id="chSlowDown"> <b>🐌 到点减速</b></label>
+              <label style="font-size:12px">离点 <input type="number" id="chSlowDist" min="0.05" max="3" step="0.05" value="0.5" style="width:56px"> m 内</label>
+              <label style="font-size:12px">降到 <input type="number" id="chSlowSpeed" min="0.05" max="1" step="0.05" value="0.2" style="width:56px"> m/s</label>
             </div>
             <p class="hint">开启后:<b>星标前往 / 巡逻队列 / 地图点选 / 坐标导航</b> 都沿 <b>RoboStudio 画、存在底盘上的虚拟轨道</b>走;停等=遇障停下等待,绕行=脱轨绕过再回轨;<b style="color:#d33">忽略动障直行=带官方 flag avoid_path_ignoring_dynamic_obstacles(思岚飞书 FAQ「直线行驶·方式2」:规划时忽略激光动态障碍、贴轨直行不刹停,静态地图障碍仍在保护)</b>。勾选 up* 项后,名字以 up 开头的点位(如 up1 出口拐弯点)在任何导航模式下都不下发 yaw,到点即止。沿轨开启时点星标/地图点选会弹选择:沿轨前往或自动导航(自由规划,专治沿轨进不去的点位)。选择会记住</p>
           </div>
@@ -1022,7 +1038,7 @@
             <div id="tuRoute"></div>
             <div class="row">
               <label>圈数 <input id="tuRounds" class="tu-lock" type="number" min="0" max="999" style="width:5em" title="路线整体重复几圈;0=无限循环(需人工终止)"></label>
-              <label>每站流水线轮次 <input id="tuFlowRounds" class="tu-lock" type="number" min="1" max="99" style="width:4em" title="每个工位流水线跑满几轮算干完(干完才去下一站)"></label>
+              <label>每站流水线轮次 <input id="tuFlowRounds" class="tu-lock" type="number" min="0" max="99" style="width:4em" title="每个工位流水线跑满几轮算干完(干完才去下一站)。填 0 = 只到位不跑流水线: 所有站都只停靠,双臂保持收好(适合单测行驶与到位精度)"></label>
             </div>
             <p class="tu-note">默认 0→1→2→3→4→5→0:勾「跑流水线」的站到站后执行(到位姿态→流水线→离开姿态),不勾的站(如 0 号点)只停靠。坐标取自底盘星标,启动时按星标最新数据刷新。</p>
           </div>
@@ -1064,6 +1080,9 @@
                 <option value="0.3">速度 30%</option>
                 <option value="0.15">速度 15%</option>
               </select>
+              <label title="与 🚗底盘页同一开关:离站进入减速距离后把底盘全局速度压到末段速度,到站后自动恢复"><input type="checkbox" id="tuSlowDown" class="tu-lock"> 🐌 到点减速</label>
+              <label>离站 <input id="tuSlowDist" class="tu-lock" type="number" min="0.05" max="3" step="0.05" style="width:4em"> m 内</label>
+              <label>降到 <input id="tuSlowSpeed" class="tu-lock" type="number" min="0.05" max="1" step="0.05" style="width:4em"> m/s</label>
             </div>
             <div class="row">
               <label>单段超时(s) <input id="tuLegTimeout" class="tu-lock" type="number" min="10" max="3600" style="width:5em"></label>
@@ -1079,6 +1098,6 @@
   </main>
 
   <div id="toast" class="toast"></div>
-  <script src="/static/app.js?v=20261201-tour4"></script>
+  <script src="/static/app.js?v=20261203-leftwait"></script>
 </body>
 </html>

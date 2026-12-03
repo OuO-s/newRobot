@@ -848,7 +848,7 @@ report("28b 读回一致(路线 4 站 / 姿态 4 个 / 未改的设置保持默�
        and cfg["settings"]["rounds"] == 2
        and cfg["settings"]["arm_order"] == "left_first"
        and cfg["settings"]["nav_mode"] == 0)
-bad = (("rounds", -1), ("rounds", 1.5), ("flow_rounds", 0), ("arm_order", "both2"),
+bad = (("rounds", -1), ("rounds", 1.5), ("flow_rounds", -1), ("arm_order", "both2"),
        ("nav_mode", 4), ("speed_ratio", 0), ("speed_ratio", True),
        ("leg_timeout_s", 1), ("arrive_tol_m", 1), ("arrive_tol_deg", 0),
        ("pose_timeout_s", 5000), ("nope", 1))
@@ -987,6 +987,59 @@ t.r.terminate("x")
 finish(t)
 report("31d 终止后所有限制解除", not t.r.active and not t.r.chassis_manual_ok
        and not t.r.arm_manual_blocked)
+
+# 32. 每站流水线轮次 = 0: 只到位不跑流水线(所有站只停靠, 双臂保持收好)
+t = setup("t32a", settings={"flow_rounds": 0})
+st = finish(t)
+ev = canon(t.ev)
+report("32a 轮次=0 → 整条路线只做 行驶+到位校验, 不摆到位姿态、不启动流水线",
+       st["state"] == "done" and t.ff.starts == 0 and count(ev, "arrive") == 0
+       and count(ev, "leave") == 2                  # 只有启动时那次收臂
+       and [e for e in ev if e[0] == "drive"] == [("drive", 0.0), ("drive", 2.9), ("drive", 5.8), ("drive", 0.0)]
+       and t.ch.moves == 4, f"ev={ev}")
+report("32b 日志明确写出只到位模式, 且没有任何流水线启动记录",
+       any("只到位不跑流水线" in ln for ln in st["log"])
+       and not any("启动流水线" in ln for ln in st["log"]))
+
+poses0 = {"arrive": {"armleft": None, "armright": None}, "leave": POSES["leave"]}
+t = setup("t32c", robot=FakeRobot(joints=LEAVE), settings={"flow_rounds": 0}, poses=poses0)
+st = finish(t)
+report("32c 只到位模式: 没有到位姿态也能跑(两臂已在离开姿态则全程不动臂)",
+       st["state"] == "done" and t.ch.moves == 4 and t.ev == [("drive", 0.0), ("drive", 2.9), ("drive", 5.8), ("drive", 0.0)],
+       f"ev={t.ev}")
+
+# 硬闸: 轮次为 0 时即使被误调用, 也绝不把 0 传给流水线(0 在流水线里=连续不限轮)
+t = setup("t32d", settings={"flow_rounds": 0})
+st = finish(t)
+try:
+    t.r._flow_step(stn("001", 2.9))
+    guard = "no error"
+except tour.TourError as e:
+    guard = e.code
+report("32d 硬闸: _flow_step 在轮次=0 时直接拒绝, start_flow 从未被调用",
+       guard == "flow_rounds" and t.ff.starts == 0, guard)
+
+report("32e 设置: flow_rounds 接受 0, 拒绝 -1 与 100",
+       tour_store.update_config({"settings": {"flow_rounds": 0}})["settings"]["flow_rounds"] == 0
+       and _raises(lambda: tour_store.update_config({"settings": {"flow_rounds": -1}})) != ""
+       and _raises(lambda: tour_store.update_config({"settings": {"flow_rounds": 100}})) != ""
+       and tour_store.update_config({"settings": {"flow_rounds": 1}})["settings"]["flow_rounds"] == 1)
+S0 = tour_store.DEFAULTS["settings"]
+rd = tour_store.readiness({"stations": [stn("001", 2.9)], "poses": poses0,
+                           "settings": {**S0, "flow_rounds": 0}})
+report("32f 只到位模式的前置: 不要求到位姿态、不要求勾了工位; 仍要求离开姿态; 给出提示",
+       rd["ok"] and any("只到位" in w for w in rd["warnings"]), rd)
+rd = tour_store.readiness({"stations": [stn("001", 2.9)], "poses": POSES,
+                           "settings": {**S0, "flow_rounds": 0, "arrive_retries": 1}})
+rd2 = tour_store.readiness({"stations": [stn("001", 2.9)],
+                            "poses": {"arrive": POSES["arrive"], "leave": {"armleft": None, "armright": None}},
+                            "settings": {**S0, "flow_rounds": 0}})
+report("32g 只到位模式仍必须有离开姿态(行驶前靠它判断臂已收好)",
+       rd2["ok"] is False and rd2["missing"] == ["未记录离开姿态·左臂", "未记录离开姿态·右臂"], rd2)
+rd = tour_store.readiness({"stations": [stn("001", 2.9)], "poses": poses0,
+                           "settings": {**S0, "flow_rounds": 2}})
+report("32h 轮次>0 时照旧要求到位姿态(行为不变)",
+       rd["ok"] is False and len(rd["missing"]) == 2 and "到位姿态" in rd["missing"][0], rd)
 
 tour.POLL_S, tour.FLOW_POLL_S, tour.SETTLE_S = _OLD_TIMING
 n_ok = sum(1 for _, ok in RESULTS if ok)

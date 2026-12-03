@@ -204,6 +204,13 @@ DEFAULTS: dict = {
         # 首轮 A1 前先等右臂量完,自身闸门跳过。右臂未定标或没在跑时左臂
         # 行为不变。按方案独立保存,默认关 —— 老方案文件不带此键=关。
         "share_startup": False,
+        # 校准期间左臂不动(2026-12-03): startup 模式 + 裁剪方案的双臂整线下,
+        # 左臂线程首轮先等右臂启动PBVS 收尾(startup_done),连裁剪机构的启动
+        # 回零/降中间点一起押后 —— 左臂/机构的大动作经机体传振,会扰了右臂
+        # 在观察位的测码(一次性定标,Δ 进全程)。见 flow._wait_right_cal。
+        # 只等首轮一次(冷启动多等一次校准,稳态节拍不变);右臂不做启动PBVS
+        # 时左臂照常立即开跑。可与 share_startup 同开。按方案独立保存,默认关。
+        "left_wait_cal": False,
     },
     "move": {
         "speed": 15,              # 动作回放/修正移动速度%
@@ -513,6 +520,9 @@ def update_config(patch: dict) -> dict:
             # 只收真布尔: "false"/0 这类经 bool() 会变 True,必须拒掉
             if not isinstance(g["share_startup"], bool):
                 raise ValueError("gate.share_startup 只能是 true/false")
+        if "left_wait_cal" in g:
+            if not isinstance(g["left_wait_cal"], bool):
+                raise ValueError("gate.left_wait_cal 只能是 true/false")
         if "rot_propagate" in g:
             if not isinstance(g["rot_propagate"], bool):
                 raise ValueError("gate.rot_propagate 只能是 true/false")
@@ -1053,6 +1063,35 @@ def readiness(cfg: dict | None = None, only: str | None = None) -> dict:
                                 "PBVS 定标,再把同一 Δ 换算到左臂基座系"
                                 "(y/z 取反)应用到左臂全部路点(A1 也在内);"
                                 "右臂未定标时左臂按自身 PBVS 配置处理")
+    # —— 校准期间左臂不动(gate.left_wait_cal,2026-12-03): 生效条件逐项提示;
+    #    没勾而右臂启动时会测码的,提一句(左臂同时动作的振动会扰定标测量) ——
+    gcfg = cfg.get("gate") or {}
+    rr = ra.get("align") or {}
+    r_cal = (rr.get("enabled", True) and bool(rr.get("ref"))
+             and bool(ra["actions"]["B2_pick"]["waypoints"]))   # 右臂启动时会测码
+    if gcfg.get("left_wait_cal"):
+        if gcfg.get("mode") != "startup":
+            warnings.append("校准期间左臂不动已勾选,但闸门模式不是『启动测一次』"
+                            " —— 不生效(它等的是右臂的启动PBVS)")
+        elif not cc.get("enabled"):
+            warnings.append("校准期间左臂不动已勾选,但裁剪编排未启用 —— 不生效"
+                            "(右臂独立观察位的启动PBVS 属裁剪编排)")
+        elif only == "armleft":
+            warnings.append("校准期间左臂不动: 单臂左测时右臂不运行,左臂不等、"
+                            "立即开跑(只在双臂整线生效)")
+        elif not r_cal:
+            warnings.append("校准期间左臂不动已勾选,但右臂 PBVS 未启用/未记录"
+                            "参考/B2_pick 无路点 —— 右臂启动时不测码,左臂不等、"
+                            "立即开跑")
+        else:
+            warnings.append("校准期间左臂不动已启用: 左臂(含机构回零/降中间点)"
+                            "等右臂启动PBVS 校准完全收尾后才开始动作 —— "
+                            "冷启动多等一次校准(≈10s),稳态节拍不变")
+    elif (want_l and want_r and cc.get("enabled")
+          and gcfg.get("mode") == "startup" and r_cal):
+        warnings.append("启动PBVS 期间左臂会同时动作(回零/升降/吸取),振动可能"
+                        "经机体传到右臂相机、扰动定标测量 —— 介意可勾参数卡的"
+                        "『校准期间左臂不动』")
     return {"ok": not missing, "missing": missing, "warnings": warnings}
 
 

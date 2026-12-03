@@ -6,6 +6,8 @@
     出发姿态(=离开姿态;两臂已在位则跳过;先收臂 → 再查升降在顶)
     ┌ 每圈、对路线里的每一站 ───────────────────────────────────────────┐
     │ 行驶(已在容差内跳过;每次行驶前自检两臂在离开姿态,不在先收臂)      │
+    │   → [重定位](12-02 加;仅 settings.reloc_station 那一站:静止重定位, │
+    │     可信区域以该站坐标为中心;车不动;没做成 → 暂停,可重试/跳过)   │
     │   → 到位校验(导航成功 且 实测位置/朝向在容差内)                    │
     │   → 不跑流水线的站(如 0 号点)→ 下一站                             │
     │   → 到位姿态(双臂) → 流水线(激活方案,每站 N 轮,跑到结束)          │
@@ -32,6 +34,7 @@
 """
 from __future__ import annotations
 
+import contextlib
 import copy
 import csv
 import math
@@ -51,20 +54,24 @@ WHICH_CN = {"arrive": "到位姿态", "leave": "离开姿态"}
 ORDER_CN = {"both": "同时走", "left_first": "先左后右", "right_first": "先右后左"}
 
 # 步骤(也是界面步进条的顺序)
-STEPS = ("depart_pose", "drive", "arrive_check", "arrive_pose", "flow", "leave_pose")
-STEP_CN = {"depart_pose": "出发姿态", "drive": "行驶", "arrive_check": "到位校验",
-           "arrive_pose": "到位姿态", "flow": "流水线", "leave_pose": "离开姿态"}
+STEPS = ("depart_pose", "drive", "relocalize", "arrive_check", "arrive_pose", "flow",
+         "leave_pose")
+STEP_CN = {"depart_pose": "出发姿态", "drive": "行驶", "relocalize": "重定位",
+           "arrive_check": "到位校验", "arrive_pose": "到位姿态", "flow": "流水线",
+           "leave_pose": "离开姿态"}
 
 # 恢复动作
 ACTIONS = ("retry", "retry_leg", "force_continue", "skip_station",
-           "skip_pose", "rerun_flow", "terminate")
+           "skip_pose", "skip_reloc", "rerun_flow", "terminate")
 ACTIONS_CN = {"retry": "重试本步", "retry_leg": "重新前往本站",
               "force_continue": "忽略偏差继续", "skip_station": "跳过本站",
               "skip_pose": "跳过姿态直接跑流水线",
+              "skip_reloc": "跳过重定位继续",
               "rerun_flow": "重跑本站流水线", "terminate": "终止协作"}
 # 各步暂停时允许的动作
 ACT_POSE = ("retry", "terminate")
 ACT_DRIVE = ("retry_leg", "skip_station", "terminate")
+ACT_RELOC = ("retry", "skip_reloc", "terminate")
 ACT_ARRIVE = ("force_continue", "retry_leg", "terminate")
 ACT_ARRIVE_POSE = ("retry", "skip_pose", "terminate")
 ACT_FLOW = ("rerun_flow", "skip_station", "terminate")
@@ -72,7 +79,7 @@ ACT_FLOW = ("rerun_flow", "skip_station", "terminate")
 CSV_COLS = ["时间", "圈", "序号", "点位", "阶段", "开始", "结束", "耗时s", "结果", "备注"]
 
 # 暂停在这些步时臂已收好、正等着行驶: 允许人工挪底盘、不许动臂
-STOWED_STEPS = ("drive", "arrive_check")
+STOWED_STEPS = ("drive", "relocalize", "arrive_check")
 
 _FLOW_JOIN_S = 240.0        # 等流水线臂线程退出的上限(单段 60s×补走 + 余量)
 # 轮询/稳定等待(模块常量只为离线测试能调小;现场用默认值)
@@ -292,14 +299,84 @@ def _cancel(ch):
         pass
 
 
+SPEED_PARAM = "base.max_moving_speed"
+# 全局压速锁:base.max_moving_speed 是整机参数,同一时刻只允许一个压速者。
+# 巡逻/单次导航(app.py 的 asyncio 锁)是另一个锁 —— 两边互斥靠下面 tick 里的让位。
+_SLOW_LOCK = threading.Lock()
+
+
+def _speed_get(ch) -> float:
+    return float(ch.get_system_parameter(SPEED_PARAM))
+
+
+def _speed_set(ch, v: float) -> None:
+    ch.set_system_parameter(SPEED_PARAM, str(v))
+
+
+@contextlib.contextmanager
+def slowdown(ch, stn: dict, dist: float | None, speed: float):
+    """到点减速上下文:yield 出压速器(调 .tick();不可用时为 None);离站 < dist 时
+    tick() 把全局速度压到 speed,退出 with(任何 return/raise)一律恢复原值并放锁。
+
+    抢不到 _SLOW_LOCK(上一段没放干净/本模块别的线程在压)或读不到原速度 →
+    yield None,本段不压速按原速走。压速写入失败抛 TourError(slow_fail):不静默
+    换成全速冲过站。
+    """
+    if dist is None:
+        yield None
+        return
+    if not _SLOW_LOCK.acquire(blocking=False):
+        yield None
+        return
+    sd = _Slowdown(ch, (float(stn["x"]), float(stn["y"])), dist, speed)
+    try:
+        sd.orig = _speed_get(ch)
+    except SlamtecError:
+        _SLOW_LOCK.release()
+        yield None
+        return
+    try:
+        yield sd
+    finally:
+        try:
+            if sd.slowed:
+                _speed_set(ch, sd.orig)
+        except SlamtecError:
+            pass                      # 底盘失联恢复不了:速度停在末段值,重启底盘复位
+        finally:
+            _SLOW_LOCK.release()
+
+
+class _Slowdown:
+    def __init__(self, ch, target: tuple, dist: float, speed: float):
+        self.ch, self.target = ch, target
+        self.dist = max(0.05, float(dist))
+        self.speed = max(0.05, float(speed))
+        self.orig: float | None = None
+        self.slowed = False
+
+    def tick(self) -> None:
+        """每个轮询点调用;进圈压速一次。"""
+        if self.slowed or self.orig is None:
+            return
+        p = self.ch.get_pose()
+        if math.hypot(p["x"] - self.target[0], p["y"] - self.target[1]) >= self.dist:
+            return
+        self.slowed = True            # 先置位:写入半成功(车收到了但回包错)也要恢复
+        _speed_set(self.ch, self.speed)
+
+
 def drive_leg(ch, stn: dict, *, nav_mode: int = 0, speed_ratio=None,
               leg_timeout_s: float = 300.0, abort=None, poll_s: float | None = None,
-              lost_limit: int = 5) -> dict:
+              lost_limit: int = 5, slow_dist: float | None = None,
+              slow_speed: float = 0.2) -> dict:
     """导航到一站并等 action 结束(严格版,不像巡逻那样把"报错"当到达)。
     要求 status==4 且 result==0;查不到动作(404)时看底盘当前动作 —— 空闲则
     交给随后的位姿校验裁定,在跑别的动作则算被抢占;其余通信错误连续
     lost_limit 次判"底盘失联"。超时取消导航。
-    返回 {action_id, result, reason, seconds};失败抛 TourError。
+    slow_dist 非 None = 到点减速(见 slowdown());此时轮询加密到 0.1s(1.2m/s 下
+    0.5s 一轮会冲过 0.6m 才反应)。压速锁被占则本段不压速,照常返回。
+    返回 {action_id, result, reason, seconds[, slowed]};失败抛 TourError。
     abort(): 每个轮询点调用,可抛 _Paused/_Stop(先取消导航再往上抛)。"""
     if abort:
         abort()
@@ -317,11 +394,16 @@ def drive_leg(ch, stn: dict, *, nav_mode: int = 0, speed_ratio=None,
     t0 = time.time()
     errs = unknown = 0
 
-    def _done(result: str, reason: str = "") -> dict:
-        return {"action_id": aid, "result": result, "reason": reason,
-                "seconds": round(time.time() - t0, 1)}
+    def _done(result: str, reason: str = "", slowed: bool = False) -> dict:
+        out = {"action_id": aid, "result": result, "reason": reason,
+               "seconds": round(time.time() - t0, 1)}
+        if slowed:
+            out["slowed"] = True
+        return out
 
-    try:
+    with slowdown(ch, stn, slow_dist, slow_speed) as sd:
+      slowed = False
+      try:
         while True:
             if abort:
                 abort()
@@ -329,7 +411,14 @@ def drive_leg(ch, stn: dict, *, nav_mode: int = 0, speed_ratio=None,
                 _cancel(ch)
                 raise TourError(f"行驶超时({leg_timeout_s:.0f}s),已取消导航",
                                 "timeout")
-            time.sleep(poll_s)
+            if sd is not None:
+                try:
+                    sd.tick()
+                except SlamtecError as e:
+                    _cancel(ch)
+                    raise TourError(f"到点减速压速失败({e})", "slow_fail") from e
+                slowed = sd.slowed
+            time.sleep(0.1 if sd is not None else poll_s)
             try:
                 a = ch.get_action(aid)
             except SlamtecError as e:
@@ -343,7 +432,7 @@ def drive_leg(ch, stn: dict, *, nav_mode: int = 0, speed_ratio=None,
                             raise TourError(f"底盘失联: {e2}", "lost") from e2
                         continue
                     if cur is None:
-                        return _done("unknown")     # 已空闲: 交给位姿校验
+                        return _done("unknown", slowed=slowed)     # 已空闲: 交给位姿校验
                     if isinstance(cur, dict) and cur.get("action_id") == aid:
                         continue                     # :current 还报它在跑
                     # 别的动作在跑: 那不是本协作发的,不替别人取消
@@ -362,14 +451,14 @@ def drive_leg(ch, stn: dict, *, nav_mode: int = 0, speed_ratio=None,
             if done is None:
                 unknown += 1
                 if unknown >= lost_limit:
-                    return _done("unknown")         # 状态形状看不懂,不盲等
+                    return _done("unknown", slowed=slowed)         # 状态形状看不懂,不盲等
                 continue
             if _result_ok(result):
-                return _done("ok", reason)
+                return _done("ok", reason, slowed)
             raise TourError(
                 f"导航{'被取消' if _result_code(result) == 'aborted' else '失败'}"
                 f"{('(' + reason + ')') if reason else ''}", _result_code(result))
-    except (_Paused, _Stop):
+      except (_Paused, _Stop):
         _cancel(ch)
         raise
 
@@ -415,6 +504,9 @@ class TourDeps:
     cancel_chassis: Callable[[], None]  # 取消底盘当前动作(仅 shutdown 兜底用)
     lift_check: Callable[[], bool] | None = None
     # ↑ 离开前查升降: 返回 True=在顶 False=未回顶,抛异常=状态未知;None=不查
+    relocalize: Callable[..., dict] | None = None
+    # ↑ 到站重定位: (x, y, half_m, timeout_s, on_tick) → slamtec_client.relocalize_blocking
+    #   的结果字典(同步阻塞)。None = 运行环境没接入;on_tick 每拍调用,可抛 _Paused
 
 
 class TourRunner:
@@ -736,6 +828,13 @@ class TourRunner:
             return "stop"
         if r == "skip_station":
             return "ok"
+        # 到站自动重定位(12-02): 配置的站行驶完先纠偏,再做到位校验 —— 定位漂了的话
+        # 先校验会白跑一趟"重新前往",纠偏之后再校验才是真实偏差
+        if self._reloc_wanted(stn):
+            r = self._do_step("relocalize", rnd, idx, stn,
+                              lambda: self._reloc_step(stn), ACT_RELOC)
+            if r == "stop":
+                return "stop"
         r = self._do_step("arrive_check", rnd, idx, stn,
                           lambda: self._check_step(stn), ACT_ARRIVE)
         if r == "stop":
@@ -810,6 +909,8 @@ class TourRunner:
             if act == "skip_station":
                 self._log(f"⏭ {ACTIONS_CN[act]}")
                 return "skip_station"
+            if act == "skip_reloc":
+                self._log(f"⚠ {ACTIONS_CN[act]}(定位未经纠偏,按当前位姿继续)")
             if act == "skip_pose":
                 self._log(f"⏭ {ACTIONS_CN[act]}")
             elif act == "force_continue":
@@ -899,11 +1000,17 @@ class TourRunner:
         for k in range(tries):
             self._log(f"驶向「{stn['name']}」({stn['x']:.2f}, {stn['y']:.2f})"
                       + (f",第 {k + 1}/{tries} 次" if tries > 1 else "") + " …")
+            slow_on = bool(S.get("slowdown"))
             out = drive_leg(
                 self.deps.ch, stn, nav_mode=int(S.get("nav_mode", 0) or 0),
                 speed_ratio=S.get("speed_ratio"),
                 leg_timeout_s=float(S.get("leg_timeout_s", 300)),
-                abort=self._check_pause)
+                abort=self._check_pause,
+                slow_dist=(float(S.get("slow_dist", 0.5)) if slow_on else None),
+                slow_speed=float(S.get("slow_speed", 0.2)))
+            if slow_on:
+                self._log("   到点减速 " + ("已生效" if out.get("slowed")
+                                           else "未触发(没进减速圈或压速锁被占,按原速走)"))
             info = self._arrival(stn)
             if info["ok"]:
                 break
@@ -914,6 +1021,35 @@ class TourRunner:
         note = (f"action={out.get('action_id')} 偏差={info['dist_m'] * 100:.0f}cm"
                 + (f" 朝向差={info['yaw_err_deg']:.1f}°"
                    if info.get("yaw_err_deg") is not None else ""))
+        return {"note": note}
+
+    def _reloc_wanted(self, stn: dict) -> bool:
+        """本站是否配置了到站自动重定位。"""
+        name = str(self.settings.get("reloc_station") or "").strip()
+        return bool(name) and str(stn.get("name") or "").strip() == name
+
+    def _reloc_step(self, stn: dict) -> dict:
+        """到站自动重定位: 静止重定位(车不动),可信区域以本站坐标为中心。"""
+        S = self.settings
+        half = float(S.get("reloc_half_m") or 0.0)
+        tmo = float(S.get("reloc_timeout_s") or 20)
+        if self.deps.relocalize is None:
+            raise TourError("运行环境没接入重定位(app.py 未装配)", "reloc_unavailable")
+        where = f"「{stn['name']}」±{half:g}m" if half > 0 else "全图"
+        self._log(f"到站重定位: 可信区域 {where},超时 {tmo:g}s(车不动)")
+        try:
+            out = self.deps.relocalize(float(stn["x"]), float(stn["y"]), half, tmo,
+                                       self._check_pause) or {}
+        except SlamtecError as e:
+            raise TourError(f"重定位时底盘通信错误: {e}", "reloc_fail") from e
+        if not out.get("ok"):
+            raise TourError(f"到站重定位没做成: {out.get('reason') or '未知原因'}"
+                            " — 可「重试本步」;确认定位没问题也可「跳过重定位继续」",
+                            "reloc_fail")
+        note = (f"质量 {out.get('quality_before')}→{out.get('quality_after')}"
+                f",修正 {out.get('shift_cm')}cm/{out.get('dyaw_deg')}°"
+                f",用时 {out.get('seconds')}s")
+        self._log("重定位成功: " + note)
         return {"note": note}
 
     def _check_step(self, stn: dict) -> dict:

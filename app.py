@@ -49,7 +49,8 @@ from ik_config import IK_HELPER, SYS_PYTHON
 from robot_client import RobotError, TianlianRobot
 from services import (AppState, CameraStreamService, ChassisService,
                       StatusPoller)
-from slamtec_client import SlamtecChassis, SlamtecError
+from slamtec_client import (SlamtecChassis, SlamtecError, action_finished,
+                            action_result, reloc_area, relocalize_blocking)
 from teach_store import TEACH_DIR, TeachFile
 
 import pick_store
@@ -237,6 +238,9 @@ class ChassisMoveToBody(BaseModel):
     precise: bool = True
     mode: int = 0
     speed_ratio: Optional[float] = None   # 0.1~1,本次导航速度比例(None=不限制)
+    slowdown: bool = False                # 到点减速:离目标 slow_dist 内压全局速度
+    slow_dist: float = 0.5                # 开始减速的距离(m)
+    slow_speed: float = 0.2               # 末段速度(m/s)
 
 
 class ChassisJoystickBody(BaseModel):
@@ -257,6 +261,12 @@ class ChassisSetPoseBody(BaseModel):
     x: float
     y: float
     yaw: Optional[float] = None    # 缺省保持当前朝向
+
+
+class ChassisRelocalizeBody(BaseModel):
+    rotate: bool = False           # False=静止重定位(默认,车不动) / True=原地旋转(本机固件实测不转)
+    timeout_s: float = 20.0        # 超时(秒):底盘做不成时会一直挂着,到时由 webapp 取消
+    area_half_m: float = 2.0       # 可信区域半边长(米),以当前估计位置为中心;0=全图
 
 
 class ChassisMappingBody(BaseModel):
@@ -1109,6 +1119,7 @@ async def chassis_artifacts():
         out["pois"] = await _call(STATE.chassis_obj.get_pois)
     except SlamtecError as e:
         out["pois"] = {"error": str(e)}
+    out["reloc_zone"] = reloc_zone()        # 协作「到站重定位站」的可信区域(叠加层画出来)
     return out
 
 
@@ -1242,6 +1253,18 @@ async def chassis_move_to(body: ChassisMoveToBody):
         action_id = await _call(STATE.chassis_obj.move_to, body.x, body.y,
                                 body.yaw, body.precise, nav_mode, ign_dyn,
                                 body.speed_ratio)
+        # 目标落在「到站重定位站」的可信区域里: 这次导航到位后自动做一次静止重定位
+        zone = _reloc_zone_hit(body.x, body.y)
+        if zone is not None and not RELOC.get("running"):
+            nav = asyncio.create_task(_reloc_after_nav(STATE.chassis_obj, action_id, zone))
+            _RELOC_NAV_TASKS.add(nav)
+            nav.add_done_callback(_RELOC_NAV_TASKS.discard)
+        if body.slowdown:
+            async with SLOWDOWN_LOCK:
+                ok, reason = await nav_with_slowdown(
+                    action_id, (body.x, body.y), body.slow_dist, body.slow_speed)
+            if not ok:
+                raise _err(f"导航{reason}", 502)
         return {"ok": True, "action_id": action_id}
     except SlamtecError as e:
         raise _err(str(e), 502)
@@ -1316,17 +1339,191 @@ async def chassis_set_pose(body: ChassisSetPoseBody):
         raise _err(str(e), 502)
 
 
+# ---------------------------------------------------------------- 自动重定位
+# RELOC = 最近一次自动重定位的进展/结果(底盘页每秒轮询 /api/chassis/relocalize/status)。
+# 三个入口都写这里: 底盘页 🔄 按钮、协作到站(tour.py 的 relocalize 步)、导航到达重定位站。
+# 同一时刻只跑一个(靠 RELOC["running"])。真机事实见 slamtec_client.relocalize_blocking。
+RELOC: dict = {"running": False, "action_id": None}
+_RELOC_TASKS: set = set()
+
+
+def _reloc_exec(ch, source: str, on_tick_extra=None, **kw) -> dict:
+    """跑一次重定位,把进展写进 RELOC。同步阻塞 —— 手动入口用 asyncio.to_thread 包,
+    协作线程直接调。异常原样抛出(协作线程靠它拿到 _Paused/_Stop、SlamtecError),
+    抛出前先把 RELOC 标成已结束。kw 见 slamtec_client.relocalize_blocking。"""
+    RELOC.clear()
+    RELOC.update(running=True, source=source, t0=time.time(),
+                 rotate=bool(kw.get("rotate")), timeout_s=kw.get("timeout_s"),
+                 area_half_m=kw.get("half_m"),
+                 center=(list(kw["center"]) if kw.get("center") is not None else None))
+
+    def tick(info: dict) -> None:
+        RELOC.update(action_id=info.get("action_id"), state=info.get("state"),
+                     stage=info.get("stage"), pose_before=info.get("pose_before"),
+                     quality_before=info.get("quality_before"))
+        if on_tick_extra is not None:
+            on_tick_extra()
+
+    try:
+        out = relocalize_blocking(ch, on_tick=tick, **kw)
+    except BaseException as e:                            # noqa: BLE001
+        why = ("协作已暂停/终止,重定位已取消"
+               if type(e).__name__ in ("_Paused", "_Stop") else f"{type(e).__name__}: {e}")
+        RELOC.update(running=False, ok=False, reason=why[:200],
+                     seconds=round(time.time() - RELOC["t0"], 1))
+        raise
+    RELOC.update(out, running=False)
+    return out
+
+
+async def _reloc_bg(ch, **kw) -> None:
+    """手动按钮 / 导航到达触发的入口: 丢到线程里跑,异常只记进 RELOC。"""
+    try:
+        await asyncio.to_thread(_reloc_exec, ch, **kw)
+    except asyncio.CancelledError:
+        pass
+    except Exception as e:                                # noqa: BLE001
+        RELOC.update(running=False, ok=False, reason=f"{type(e).__name__}: {e}"[:200])
+
+
+def _reloc_spawn(ch, **kw) -> None:
+    task = asyncio.create_task(_reloc_bg(ch, **kw))
+    _RELOC_TASKS.add(task)            # asyncio 只持弱引用,自己留一份免得被回收
+    task.add_done_callback(_RELOC_TASKS.discard)
+
+
+_RELOC_NAV_TASKS: set = set()         # 等导航到位的后台任务(同上,留强引用)
+
+
+def reloc_zone() -> dict | None:
+    """协作配置的「到站重定位站」→ 可信区域:
+    {name, x0, y0, half_m, timeout_s, x, y, width, height}(x/y=矩形角点;half_m=0 全图时
+    只有 x0/y0)。未配置或站不在路线里 → None。协作运行/暂停中用运行时路线(启动时
+    已按星标刷新坐标),否则用配置里的站。"""
+    try:
+        live = _TOUR.active
+        if live and _TOUR.settings is not None and _TOUR.route is not None:
+            S, stations = _TOUR.settings, _TOUR.route
+        else:
+            cfg = tour_store.load_config()
+            S, stations = cfg.get("settings") or {}, cfg.get("stations") or []
+        name = str(S.get("reloc_station") or "").strip()
+        half = float(S.get("reloc_half_m") or 0.0)
+        for stn in stations:
+            if name and str(stn.get("name") or "").strip() == name:
+                area = reloc_area((stn["x"], stn["y"]), half) or {}
+                return {"name": name, "x0": float(stn["x"]), "y0": float(stn["y"]),
+                        "half_m": half, "timeout_s": float(S.get("reloc_timeout_s") or 20),
+                        "x": area.get("x"), "y": area.get("y"),
+                        "width": area.get("width"), "height": area.get("height")}
+    except Exception:                                     # noqa: BLE001
+        pass                     # 配置坏了/读失败 → 当作没配,别挡住地图和导航
+    return None
+
+
+def _reloc_zone_hit(x: float, y: float) -> dict | None:
+    """坐标是否落在重定位站的可信区域里(全图模式不算)。"""
+    z = reloc_zone()
+    if z and z.get("width") and z["x"] <= x <= z["x"] + z["width"] \
+            and z["y"] <= y <= z["y"] + z["height"]:
+        return z
+    return None
+
+
+async def _reloc_after_nav(ch, action_id: int, zone: dict, cap_s: float = 900.0) -> None:
+    """导航目标落在重定位站的可信区域里: 等这次导航成功结束、底盘空闲后,自动做一次
+    静止重定位(车不动)。导航失败/被顶掉,或其间协作/巡逻已接管 → 不做。"""
+    try:
+        t0 = time.time()
+        while time.time() - t0 < cap_s:
+            await asyncio.sleep(0.5)
+            a = await _call(ch.get_action, action_id)
+            if action_finished(a):
+                break
+        else:
+            return
+        st = a.get("state") if isinstance(a, dict) and isinstance(a.get("state"), dict) else (a or {})
+        if action_result(st) != "ok":          # 没成功到位就不做
+            return
+        await asyncio.sleep(0.3)
+        if _TOUR.active or RELOC.get("running"):
+            return
+        if await _call(ch.get_current_action):
+            return                             # 用户已经接着发了别的动作
+        await _reloc_bg(ch, source=f"到达 {zone['name']}", half_m=float(zone["half_m"]),
+                        timeout_s=float(zone["timeout_s"]),
+                        center=(zone["x0"], zone["y0"]), rotate=False)
+    except asyncio.CancelledError:
+        raise
+    except SlamtecError:
+        pass
+
+
+def _tour_relocalize(x, y, half_m, timeout_s, on_tick=None) -> dict:
+    """协作线程里的到站重定位(TourDeps.relocalize): 同步;可信区域以站点坐标为中心;
+    进度同步显示到底盘页。on_tick = tour._check_pause(人工⏸/■ 时抛出 → 先取消动作)。"""
+    if STATE.chassis_obj is None:
+        raise RuntimeError("底盘未连接")
+    return _reloc_exec(STATE.chassis_obj, "协作到站", on_tick_extra=on_tick,
+                       half_m=float(half_m), timeout_s=float(timeout_s),
+                       center=(float(x), float(y)), rotate=False)
+
+
 @app.post("/api/chassis/relocalize")
-async def chassis_relocalize():
-    """自动重定位:底盘原地旋转重建定位(会动,慎用)。"""
+async def chassis_relocalize(body: ChassisRelocalizeBody):
+    """底盘页 🔄 自动重定位: 静止重定位,可信区域以当前估计位置为中心。
+    起后台任务就返回;进展/结果由前端轮询 /api/chassis/relocalize/status。"""
     _tour_guard_chassis()
     if not STATE.chassis_obj:
         raise _err("底盘未连接", 409)
+    # 巡逻在跑时不能重定位:新动作会把巡逻当前段顶掉,而巡逻把"动作消失"当成
+    # 该段已完成 → 立刻发下一段导航,又把重定位顶掉。
+    if PATROL["task"] and not PATROL["task"].done():
+        raise _err("巡逻运行中,先停止巡逻再重定位", 409)
+    if RELOC.get("running"):
+        raise _err("已有一次重定位在进行,等它结束或 ⏹ 取消", 409)
+    ch = STATE.chassis_obj
     try:
-        action_id = await _call(STATE.chassis_obj.relocalize)
-        return {"ok": True, "action_id": action_id}
+        cur = await _call(ch.get_current_action)
     except SlamtecError as e:
         raise _err(str(e), 502)
+    if cur:
+        raise _err(f"底盘有动作在跑({(cur.get('action_name') or '').split('.')[-1]}),"
+                   "先 ⏹ 取消再重定位", 409)
+    half = max(0.0, min(30.0, float(body.area_half_m)))
+    _reloc_spawn(ch, source="手动", half_m=half,
+                 timeout_s=max(5.0, min(120.0, float(body.timeout_s))),
+                 rotate=bool(body.rotate))
+    return {"ok": True, "started": True, "rotate": body.rotate, "area_half_m": half}
+
+
+@app.get("/api/chassis/relocalize/status")
+async def chassis_relocalize_status():
+    """最近一次自动重定位的进展/结果(底盘页轮询)。没发起过: {"running": false}。
+    seconds: 进行中=已用时间,结束=总耗时。task_alive: 后台任务还在(排查"一直进行中")。"""
+    out = dict(RELOC)
+    if out.get("running"):
+        out["seconds"] = round(time.time() - out["t0"], 1) if out.get("t0") else 0.0
+    out["task_alive"] = bool(_RELOC_TASKS)
+    return out
+
+
+@app.get("/api/chassis/loc_status")
+async def chassis_loc_status():
+    """定位状态快照(直查底盘,不走轮询缓存):{pose, quality}。
+    quality=定位质量 0~100,越大越好;固件不支持该接口时为 null。"""
+    if not STATE.chassis_obj:
+        raise _err("底盘未连接", 409)
+    ch = STATE.chassis_obj
+    try:
+        pose = await _call(ch.get_pose)
+    except SlamtecError as e:
+        raise _err(str(e), 502)
+    try:
+        quality = await _call(ch.get_localization_quality)
+    except SlamtecError:
+        quality = None
+    return {"pose": pose, "quality": quality}
 
 
 @app.post("/api/chassis/map_save")
@@ -1398,7 +1595,11 @@ async def chassis_max_speed_get():
     try:
         v = await _call(STATE.chassis_obj.get_system_parameter,
                         "base.max_moving_speed")
-        return {"max_moving_speed": float(v)}
+        out = {"max_moving_speed": float(v)}
+        if SLOWDOWN_ACTIVE:                       # 压速中:真实"平时速度"是待恢复值
+            out["max_moving_speed"] = SLOWDOWN_ACTIVE["restore"]
+            out["slowing_to"] = SLOWDOWN_ACTIVE["slow"]
+        return out
     except (SlamtecError, TypeError, ValueError) as e:
         raise _err(f"读取速度参数失败: {e}", 502)
 
@@ -1411,12 +1612,19 @@ async def chassis_max_speed_set(body: ChassisMaxSpeedBody):
         raise _err("底盘未连接", 409)
     if not 0.05 <= body.max_moving_speed <= 3.0:
         raise _err("速度范围 0.05~3.0 m/s")
+    if SLOWDOWN_ACTIVE:
+        raise _err("到点减速进行中(压到 %.2f m/s),结束后会自动恢复 %.2f m/s,稍后再设"
+                   % (SLOWDOWN_ACTIVE["slow"], SLOWDOWN_ACTIVE["restore"]), 409)
     try:
         await _call(STATE.chassis_obj.set_system_parameter,
                     "base.max_moving_speed", body.max_moving_speed)
         v = await _call(STATE.chassis_obj.get_system_parameter,
                         "base.max_moving_speed")
-        return {"ok": True, "max_moving_speed": float(v)}
+        out = {"ok": True, "max_moving_speed": float(v)}
+        if SLOWDOWN_ACTIVE:                       # 压速中:真实"平时速度"是待恢复值
+            out["max_moving_speed"] = SLOWDOWN_ACTIVE["restore"]
+            out["slowing_to"] = SLOWDOWN_ACTIVE["slow"]
+        return out
     except (SlamtecError, TypeError, ValueError) as e:
         raise _err(f"设置速度失败: {e}", 502)
 
@@ -1515,6 +1723,9 @@ class ChassisPatrolBody(BaseModel):
     leg_timeout_s: float = 300.0  # 单段(去一个点)超时
     nav_mode: int = 0            # 0 自动规划 / 1 沿轨停等 / 2 沿轨绕行 / 3 沿轨+忽略动态障碍
     speed_ratio: Optional[float] = None  # 0.1~1,每段导航速度比例(None=不限制)
+    slowdown: bool = False               # 到点减速:每段离目标 slow_dist 内压速
+    slow_dist: float = 0.5
+    slow_speed: float = 0.2
 
 
 _PATROL_COLS = ["时间", "轮次", "序号", "点位", "X", "Y", "Yaw",
@@ -1564,6 +1775,74 @@ async def _patrol_wait_action(action_id: int, st: dict) -> tuple[bool, str]:
     return False, "停止"
 
 
+# ---------------------------------------------------------------- 到点减速
+# 离目标 < slow_dist 时把 base.max_moving_speed 压到 slow_speed,动作结束(成败/停止/超时
+# 一律)恢复原值。改的是全局系统参数 → 全进程一把锁:同一时刻只允许一个导航在压速,
+# 期间的"设置最大速度"请求排队,压速期间不接受新导航(避免两个动作抢恢复)。
+SLOWDOWN_LOCK = asyncio.Lock()
+SLOWDOWN_ACTIVE: dict = {}          # {"target":(x,y), "restore":float, "slow":float} 运行中
+SPEED_PARAM = "base.max_moving_speed"
+
+
+async def _speed_set(v: float) -> None:
+    await _call(STATE.chassis_obj.set_system_parameter, SPEED_PARAM, str(v))
+
+
+async def nav_with_slowdown(action_id: int, target: tuple, slow_dist: float,
+                            slow_speed: float, st: dict | None = None) -> tuple[bool, str]:
+    """压速等待一段导航。返回 (ok, reason);ok=False 的 reason:超时/停止/失败。
+    st=None 用于单次导航(无 stop/超时字段,用默认值)。"""
+    slow_dist = max(0.05, float(slow_dist))
+    slow_speed = max(0.05, float(slow_speed))
+    st = st or {}
+    timeout_s = float(st.get("leg_timeout_s") or 300)
+    ch = STATE.chassis_obj
+    orig = float(await _call(ch.get_system_parameter, SPEED_PARAM))
+    SLOWDOWN_ACTIVE.clear()
+    SLOWDOWN_ACTIVE.update(target=target, restore=orig, slow=slow_speed)
+    slowed = False
+    t0 = time.time()
+    try:
+        while not st.get("stop"):
+            pose = await _call(ch.get_pose)
+            left = math.hypot(pose["x"] - target[0], pose["y"] - target[1])
+            # 先判动作是否已结束:已在点上/秒结束时不必压速(否则白写一次速度)
+            a = await _call(ch.get_action, action_id)
+            status = (a.get("state") or {}).get("status", a.get("status"))
+            done = not (isinstance(status, (int, float)) and status <= 3
+                        or isinstance(status, str) and any(k in status.lower()
+                                for k in ("run", "wait", "new", "start", "pend")))
+            if done:
+                # 动作已结束,确认确实到位(防"报 done 但没到")
+                if left > 0.15:
+                    return False, f"未到点(差{left:.2f}m)"
+                return True, ""
+            if not slowed and left < slow_dist:
+                await _speed_set(slow_speed)     # 写失败直接抛出 → 统一报失败,不静默全速
+                slowed = True
+            if time.time() - t0 > timeout_s:
+                try:
+                    await _call(ch.cancel_action)
+                except SlamtecError:
+                    pass
+                return False, "超时"
+            await asyncio.sleep(0.1)
+        try:
+            await _call(ch.cancel_action)
+        except SlamtecError:
+            pass
+        return False, "停止"
+    except SlamtecError as e:
+        return False, f"失败({e})"
+    finally:
+        if slowed:
+            try:
+                await _speed_set(orig)
+            except SlamtecError:
+                pass
+        SLOWDOWN_ACTIVE.clear()
+
+
 async def _patrol_leg(ch, st: dict, pt: dict) -> tuple[bool, str, str]:
     """走一"腿":带 path(轨道密点)则逐点链走(中间点不精停,终点精停+朝向),
     否则单次 move_to。nav_mode>0 时按底盘虚拟轨道走(单次 move_to 带 mode)。
@@ -1581,6 +1860,11 @@ async def _patrol_leg(ch, st: dict, pt: dict) -> tuple[bool, str, str]:
                               ign_dyn, st.get("speed_ratio"))
         except SlamtecError as e:
             return False, f"失败({e})", "沿轨(底盘)"
+        if st.get("slowdown"):
+            async with SLOWDOWN_LOCK:
+                ok, reason = await nav_with_slowdown(
+                    aid, (pt["x"], pt["y"]), st["slow_dist"], st["slow_speed"], st)
+            return ok, reason, "沿轨·到点减速"
         ok, reason = await _patrol_wait_action(aid, st)
         return ok, reason, "沿轨(底盘)"
     path = pt.get("path") or []
@@ -1680,6 +1964,7 @@ def _patrol_public(st: dict | None) -> dict:
             "points_n": len(st["points"]), "log_file": st["log_path"].name,
             "nav_mode": st.get("nav_mode", 0),
             "speed_ratio": st.get("speed_ratio"),
+            "slowdown": st.get("slowdown", False),
             "last_error": st.get("last_error", ""),
             "recent": st["recent"][-50:]}
 
@@ -1691,6 +1976,8 @@ async def chassis_patrol_start(body: ChassisPatrolBody):
         raise _err("底盘未连接", 409)
     if PATROL["task"] and not PATROL["task"].done():
         raise _err("巡逻已在运行,先停止", 409)
+    if RELOC.get("running"):
+        raise _err("自动重定位进行中,等它结束或先 ⏹ 取消再启动巡逻", 409)
     pts = []
     for i, p in enumerate(body.points):
         try:
@@ -1723,6 +2010,9 @@ async def chassis_patrol_start(body: ChassisPatrolBody):
           "nav_mode": min(3, max(0, int(body.nav_mode))),
                 "speed_ratio": (None if body.speed_ratio is None
                                 else max(0.1, min(1.0, float(body.speed_ratio)))),
+                "slowdown": bool(body.slowdown),
+                "slow_dist": max(0.05, float(body.slow_dist)),
+                "slow_speed": max(0.05, min(float(body.slow_speed), 1.0)),
           "rounds": int(body.rounds),
           "round_pause_s": max(0.0, float(body.round_pause_s)),
           "leg_timeout_s": min(3600.0, max(10.0, float(body.leg_timeout_s))),
@@ -3391,6 +3681,9 @@ def _flow_running() -> bool:
 class TourStartBody(BaseModel):
     nav_mode: Optional[int] = None          # 本次导航模式覆盖(页面设置存在浏览器)
     speed_ratio: Optional[float] = None     # 本次速度比例覆盖
+    slowdown: Optional[bool] = None         # 到点减速开关覆盖(与底盘页同一份记忆)
+    slow_dist: Optional[float] = None       # 离站减速距离(m)
+    slow_speed: Optional[float] = None      # 末段速度(m/s)
 
 
 class TourResumeBody(BaseModel):
@@ -3410,6 +3703,9 @@ def _tour_start_flow(rounds: int) -> dict:
         raise RuntimeError("一步到位任务运行中,先停止再启动流水线")
     if STATE.robot is None:
         raise RuntimeError("机器人未连接")
+    if int(rounds) <= 0:
+        # 硬闸: 流水线自己的语义里 rounds=0/None = 连续不限轮,0 绝不能传下去
+        raise RuntimeError("每站流水线轮次为 0(只到位不跑流水线),不应启动流水线")
     _PICK_PROVIDER.shutdown()
     return _FLOW.start(STATE.robot, step_mode=False, only=None,
                        rounds=int(rounds))
@@ -3440,12 +3736,14 @@ def _tour_lift_check():
     return _check
 
 
-def _tour_deps() -> TourDeps:
+def _tour_deps(just_stop: bool = False) -> TourDeps:
     return TourDeps(robot=STATE.robot, ch=STATE.chassis_obj, flow=_FLOW,
                     start_flow=_tour_start_flow, flow_stop=_FLOW.stop,
                     active_flow=flow_store.active_flow,
                     cancel_chassis=_tour_cancel_chassis,
-                    lift_check=_tour_lift_check())
+                    # 只到位模式不跑流水线、机构不会动 → 行驶前不查升降回顶
+                    lift_check=None if just_stop else _tour_lift_check(),
+                    relocalize=_tour_relocalize)
 
 
 def _tour_precheck(cfg: dict) -> dict:
@@ -3453,18 +3751,25 @@ def _tour_precheck(cfg: dict) -> dict:
     缺任一项 missing 拒绝启动;warnings 只提示。不抛 HTTPException。"""
     missing: list = []
     warnings: list = []
+    just_stop = tour_store.stop_only(cfg["settings"])     # 只到位不跑流水线
     rd = tour_store.readiness(cfg)
     missing += rd["missing"]
     warnings += rd["warnings"]
+    reloc_name = str((cfg.get("settings") or {}).get("reloc_station") or "").strip()
+    if reloc_name and reloc_name not in [str(s.get("name") or "").strip()
+                                         for s in cfg.get("stations") or []]:
+        warnings.append(f"到站重定位站「{reloc_name}」不在路线里,本次不会自动重定位")
     if STATE.robot is None:
         missing.append("机器人未连接")
     if STATE.chassis_obj is None:
         missing.append("底盘未连接(到 🚗底盘页点连接,或点本页「连接底盘」)")
     fcfg = flow_store.load_config()
     if not missing:
-        frd = flow_store.readiness(fcfg)         # 裁剪方案会实时探测 Jetson
-        missing += [f"流水线前置: {m}" for m in (frd.get("missing") or [])]
-        warnings += [f"流水线: {w}" for w in (frd.get("warnings") or [])]
+        if not just_stop:
+            # 只到位模式不跑流水线 → 不查流水线方案的前置(裁剪方案会实时探测 Jetson)
+            frd = flow_store.readiness(fcfg)
+            missing += [f"流水线前置: {m}" for m in (frd.get("missing") or [])]
+            warnings += [f"流水线: {w}" for w in (frd.get("warnings") or [])]
         if _FLOW.running:
             missing.append("流水线正在运行,先停止")
         if _PICK_JOB is not None and not _PICK_JOB._done:
@@ -3491,11 +3796,12 @@ def _tour_precheck(cfg: dict) -> dict:
                 missing.append(f"{tour.ARM_CN[arm]}关节反馈接近全 0"
                                "(驱动器无电或急停?)")
     cutter = fcfg.get("cutter") or {}
-    if cutter.get("enabled") and cutter.get("sim"):
-        warnings.append("激活方案开着裁剪机构 SIM: 升降/推杆只占位不动"
-                        "(行驶前不查升降回顶)")
-    if ((fcfg.get("arms") or {}).get("armleft") or {}).get("skip_pick"):
-        warnings.append("激活方案开着「左臂跳过视觉吸取」")
+    if not just_stop:                 # 只到位模式下流水线不跑,方案里的开关与本次无关
+        if cutter.get("enabled") and cutter.get("sim"):
+            warnings.append("激活方案开着裁剪机构 SIM: 升降/推杆只占位不动"
+                            "(行驶前不查升降回顶)")
+        if ((fcfg.get("arms") or {}).get("armleft") or {}).get("skip_pick"):
+            warnings.append("激活方案开着「左臂跳过视觉吸取」")
     for arm in tour.ARMS:
         spd = speed_store.get_speed(arm)
         if spd < 30:
@@ -3614,6 +3920,8 @@ def tour_pose_clear(body: TourPoseBody):
 async def tour_start(body: TourStartBody):
     if _TOUR.active:
         raise _err("协作已在进行(运行/暂停),先 ■终止", 409)
+    if RELOC.get("running"):
+        raise _err("自动重定位进行中,等它结束或先 ⏹ 取消再启动协作", 409)
     cfg = tour_store.load_config()
     settings = dict(cfg["settings"])
     try:        # 页面上的沿轨模式/速度比例存在浏览器,启动时随请求带上来
@@ -3623,12 +3931,24 @@ async def tour_start(body: TourStartBody):
         if body.speed_ratio is not None:
             settings = tour_store.clean_settings(
                 {"speed_ratio": body.speed_ratio}, base=settings)
+        slow_patch = {k: getattr(body, k) for k in
+                      ("slowdown", "slow_dist", "slow_speed") if getattr(body, k) is not None}
+        if slow_patch:
+            settings = tour_store.clean_settings(slow_patch, base=settings)
     except ValueError as e:
         raise _err(str(e), 400)
+    if settings.get("slowdown") and SLOWDOWN_ACTIVE:
+        # 巡逻/单次导航正在压全局速度:两边恢复值会互相覆盖 → 不带减速启动
+        warnings_slow = "到点减速未启用: 另一个导航正在压速, 本次协作按原速走"
+        settings = dict(settings, slowdown=False)
+    else:
+        warnings_slow = ""
     pre = await _call(_tour_precheck, cfg)
     if not pre["ok"]:
         raise _err("前置检查未通过: " + "; ".join(pre["missing"]))
     warnings = list(pre["warnings"])
+    if warnings_slow:
+        warnings.append(warnings_slow)
     stations = json.loads(json.dumps(cfg["stations"]))        # 深拷贝
     try:        # 星标坐标按底盘最新数据刷新(RoboStudio 里拖动过也不怕)
         stations, notes = tour_store.refresh_poi_coords(
@@ -3637,8 +3957,9 @@ async def tour_start(body: TourStartBody):
     except SlamtecError as e:
         warnings.append(f"星标列表读取失败({e}),沿用保存的坐标")
     try:
-        return _TOUR.start(stations, settings, _tour_deps(), cfg["poses"],
-                           warnings)
+        return _TOUR.start(stations, settings,
+                           _tour_deps(tour_store.stop_only(settings)),
+                           cfg["poses"], warnings)
     except ValueError as e:
         raise _err(str(e), 409)
 

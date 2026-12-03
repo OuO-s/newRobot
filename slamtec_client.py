@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import socket
 import struct
 import time
@@ -25,6 +26,155 @@ ACTION_MOVE_BY = "slamtec.agent.actions.MoveByAction"
 ACTION_ROTATE_TO = "slamtec.agent.actions.RotateToAction"
 ACTION_GO_HOME = "slamtec.agent.actions.GoHomeAction"
 ACTION_MANUAL_RELOC = "slamtec.agent.actions.ManualRelocalizationAction"
+ACTION_RECOVER_LOC = "slamtec.agent.actions.RecoverLocalizationAction"
+
+
+def reloc_area(center, half_m: float) -> dict | None:
+    """重定位的可信区域矩形: center=(x, y) 中心, half_m 半边长; <=0 返回 None(全图)。
+    Slamware Rectangle 的 (x, y) 是角点(右/上边界 = x+width / y+height,见 SDK RectangleF)。"""
+    if half_m <= 0:
+        return None
+    h = float(half_m)
+    return {"x": float(center[0]) - h, "y": float(center[1]) - h,
+            "width": 2 * h, "height": 2 * h}
+
+
+def action_finished(a: dict | None) -> bool:
+    """Slamware 动作查询结果是否已结束。兼容 {state:{status}} 与扁平结构;
+    status 可能是数字枚举(0 新建/1 执行/3 暂停/4 结束)也可能是不分大小写的英文串。"""
+    if not a:
+        return True
+    st = a.get("state")
+    s = st.get("status") if isinstance(st, dict) else a.get("status")
+    if s is None or isinstance(s, bool):
+        return False
+    if isinstance(s, (int, float)):
+        return s >= 4
+    low = str(s).lower()
+    return not any(k in low for k in ("run", "work", "wait", "new", "start", "pend",
+                                      "paus", "busy"))
+
+
+def action_result(state) -> str:
+    """动作结束后 state 里 result 的判读 → "ok" / "aborted" / "failed"(与 tour 同口径:
+    0 / 缺省 / success 算成功,-2 / aborted / cancelled 算取消,其余失败)。"""
+    st = state if isinstance(state, dict) else {}
+    r = st.get("result")
+    low = str(r).lower() if r is not None else ""
+    if r == 0 or r is None or r == "" or (
+            not isinstance(r, (int, float)) and not any(
+                k in low for k in ("fail", "abort", "cancel", "error", "time"))):
+        return "ok"
+    if r == -2 or "abort" in low or "cancel" in low:
+        return "aborted"
+    return "failed"
+
+
+def _cancel_if_current(ch, action_id) -> None:
+    """取消底盘当前动作 —— 仅当当前动作就是它(别误杀顶掉它的别的动作)。失败不抛。"""
+    try:
+        cur = ch.get_current_action()
+        if cur and cur.get("action_id") == action_id:
+            ch.cancel_action()
+    except SlamtecError:
+        pass
+
+
+def relocalize_blocking(ch, *, half_m: float = 2.0, timeout_s: float = 20.0,
+                        center=None, rotate: bool = False,
+                        on_tick=None, poll_s: float = 0.3) -> dict:
+    """自动重定位"一步到位"(阻塞式,放工作线程里跑):快照 → 下发 → 轮询到结束 → 汇总。
+
+    可信区域以 center=(x, y) 为中心(缺省=机器人当前估计位置),half_m<=0 为全图。
+    超过 timeout_s 还没结束就替底盘取消 —— 做不成的重定位(区域框错 / 旋转模式)底盘
+    会一直挂着,不按 max_recover_time 结束(2026-12-02 Hermes 5.2.1 实测挂了约 2 分钟;
+    成功时静止重定位 0.7~2.5s 即返回)。只取消"当前动作仍是它"的情况。
+
+    on_tick(info): 每拍回调(刷新界面)。它抛异常 = 中途放弃,先取消该动作再把异常抛出去。
+    返回 {ok, reason, timed_out, lost, seconds, action_id, state, stage, area,
+          pose_before, pose_after, quality_before, quality_after, shift_cm, dyaw_deg}。
+    底盘通信错误(SlamtecError)直接抛出,抛出前同样先取消该动作。
+    """
+    t0 = time.time()
+    pose0 = ch.get_pose()
+    try:
+        q0 = ch.get_localization_quality()
+    except SlamtecError:
+        q0 = None                                   # 老固件没有定位质量接口
+    cx, cy = center if center is not None else (float(pose0["x"]), float(pose0["y"]))
+    area = reloc_area((cx, cy), half_m)
+    aid = ch.relocalize(rotate, int(timeout_s * 1000), area)
+    out = {"ok": False, "reason": "", "timed_out": False, "lost": False,
+           "rotate": bool(rotate), "area": area, "action_id": aid,
+           "pose_before": pose0, "quality_before": q0}
+
+    def tick(a: dict) -> None:
+        st = a.get("state")
+        out["state"] = ({k: st.get(k) for k in ("status", "result", "reason")}
+                        if isinstance(st, dict) else st)
+        out["stage"] = a.get("stage")
+        if on_tick is not None:
+            on_tick(dict(out))
+
+    try:
+        while True:
+            time.sleep(poll_s)
+            try:
+                a = ch.get_action(aid)
+            except SlamtecError as e:
+                if "HTTP 404" in str(e):
+                    out["lost"] = True                 # 底盘查不到(重启过)
+                    break
+                raise
+            if not a:
+                out["lost"] = True
+                break
+            tick(a)
+            if action_finished(a):
+                break
+            if time.time() - t0 > timeout_s:
+                cur = ch.get_current_action()
+                if cur and cur.get("action_id") == aid:
+                    ch.cancel_action()
+                    out["timed_out"] = True
+                else:
+                    out["preempted"] = True            # 已被别的动作顶掉
+                break
+    except BaseException:
+        _cancel_if_current(ch, aid)
+        raise
+
+    try:
+        pose1 = ch.get_pose()
+    except SlamtecError:
+        pose1 = None
+    try:
+        q1 = ch.get_localization_quality()
+    except SlamtecError:
+        q1 = None
+    out.update(pose_after=pose1, quality_after=q1,
+               seconds=round(time.time() - t0, 1))
+    try:
+        out["shift_cm"] = round(math.hypot(pose1["x"] - pose0["x"],
+                                           pose1["y"] - pose0["y"]) * 100, 1)
+        out["dyaw_deg"] = round(abs(math.degrees((pose1["yaw"] - pose0["yaw"] + math.pi)
+                                                % (2 * math.pi) - math.pi)), 1)
+    except (TypeError, KeyError, ValueError):
+        out["shift_cm"] = out["dyaw_deg"] = None
+    verdict = action_result(out.get("state"))
+    if out["lost"]:
+        out["reason"] = "底盘查不到该动作(底盘重启过),结果未知"
+    elif out["timed_out"]:
+        out["reason"] = f"超时: 底盘 {timeout_s:g}s 内没完成重定位,已取消"
+    elif verdict == "ok":
+        out["ok"] = True
+    elif verdict == "aborted":
+        out["reason"] = "已被取消"
+    else:
+        st = out.get("state") or {}
+        why = st.get("reason") if isinstance(st, dict) else ""
+        out["reason"] = f"底盘判定失败({why or (st.get('result') if isinstance(st, dict) else '?')})"
+    return out
 
 
 class SlamtecChassis:
@@ -60,6 +210,10 @@ class SlamtecChassis:
     def set_pose(self, x: float, y: float, yaw: float) -> None:
         self._request("PUT", "/api/core/slam/v1/localization/pose",
                       {"x": x, "y": y, "z": 0.0, "yaw": yaw, "pitch": 0.0, "roll": 0.0})
+
+    def get_localization_quality(self) -> int:
+        """定位质量 0~100,越大越好(固件不支持该接口时抛 SlamtecError)。"""
+        return int(self._request("GET", "/api/core/slam/v1/localization/quality").json())
 
     # ------------------------------------------------------------------ 运动
     def move_to(self, x: float, y: float, yaw: float | None = None,
@@ -215,8 +369,33 @@ class SlamtecChassis:
         }).json()
         return int(payload.get("action_id", -1))
 
-    def relocalize(self) -> int:
-        """自动重定位:底盘主动旋转/扫描匹配重建定位(机器人会原地转动)。"""
+    def relocalize(self, rotate: bool = False, timeout_ms: int = 20000,
+                   area: dict | None = None) -> int:
+        """自动重定位(RecoverLocalizationAction):在地图里重新确定自己的位姿,返回 action_id。
+
+        rotate=False 静止重定位(NoMove,车不动 —— 本机可用);rotate=True 原地旋转
+        (RotateOnly —— 本机固件实测不转且动作一直挂着,见 relocalize_blocking)。
+        area = 可信区域矩形(车大概在哪就在哪重新匹配,见 reloc_area);None = 全图。
+        max_recover_time 只是建议值: 做不成时底盘并不按它结束,超时收尾靠调用方。
+        结果用 get_action 轮询:status>=4 已结束,result 0 成功/-1 失败/-2 被取消。
+
+        别用 ManualRelocalizationAction 做"自动重定位"(2026-12-02 排查:此前误用,
+        按下去底盘毫无反应)—— 那是"被人推着走的同时找回定位"的推车重定位,
+        机器人自己不动、参数必须为空,见 manual_relocalize。
+        依据:docs.slamtec.com「创建新的运动行为」的 action_name 说明。
+        """
+        options: dict = {"relocalization_options": {
+            "recover_movement_type": "RotateOnly" if rotate else "NoMove",
+            "max_recover_time": int(timeout_ms)}}
+        if area:
+            options["area"] = area
+        payload = self._request("POST", "/api/core/motion/v1/actions", {
+            "action_name": ACTION_RECOVER_LOC, "options": options}).json()
+        return int(payload.get("action_id", -1))
+
+    def manual_relocalize(self) -> int:
+        """推车重定位(ManualRelocalizationAction):机器人**不会自己动**,在人推着它
+        走的同时尝试找回定位,重定位成功或被推到充电桩上时动作结束。参数为空。"""
         payload = self._request("POST", "/api/core/motion/v1/actions", {
             "action_name": ACTION_MANUAL_RELOC}).json()
         return int(payload.get("action_id", -1))

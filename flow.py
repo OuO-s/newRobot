@@ -59,6 +59,13 @@
     参考/Δ 在死区内)或没在跑(单臂测试)时左臂什么都不动,按自身 PBVS
     配置处理。按方案独立保存,默认关。
 
+  - 校准期间左臂不动(gate.left_wait_cal,2026-12-03;仅裁剪方案的双臂整线):
+    左臂线程首轮第一件事 = 等右臂启动PBVS 收尾(startup_done),连裁剪机构的
+    启动回零/降中间点一起押后 —— 左臂/机构的大动作经机体传振,会扰了右臂
+    在观察位的测码定标(一次性定标,Δ 进全程)。只等首轮一次,代价=冷启动多
+    等一次校准,稳态节拍不变。右臂不做启动PBVS(非 startup/停用/无参考/没在
+    跑/B2_pick 无路点)时左臂照常立即开跑。见 _wait_right_cal。
+
   - 左臂跳过视觉吸取(arms.armleft.skip_pick,2026-12-01;按方案保存,默认
     关): 裁剪/经典左臂循环里 A1 到位后不检测、不吸取,直接去 A2 —— 只测
     PBVS/放料位用。A2 处的"放料"只是断真空指令,令牌/机构时序不变。
@@ -2119,6 +2126,46 @@ class ArmLoop:
         g = self.runner.cfg.get("gate") or {}
         return bool(g.get("share_startup")) and g.get("mode") == "startup"
 
+    def _wait_right_cal(self) -> bool:
+        """校准期间左臂不动(gate.left_wait_cal,2026-12-03;仅裁剪方案的双臂
+        整线)。左臂线程(_loop_left_cutter)首轮第一件事调用;返回 True=本次
+        生效(真的等了右臂)。
+
+        左臂连裁剪机构的启动回零/降中间点一起,等右臂启动PBVS 收尾
+        (startup_done: 回观察位+测码修正+重解全部做完;停用/无参考/抛错
+        也算收尾)才开始动作 —— 左臂/机构的大动作经机体传振,右臂正在观察位
+        测码时读数会抖,而这次定标的 Δ 要进全程(12-03 用户现场: 右臂
+        测量/修正 期间左臂一直在并行吸第①摞)。只等首轮一次;右臂收尾后
+        自己那段"观察位→B2 点1"不在测量期,不必等。代价=冷启动多等一次
+        校准(≈右臂回观察位+测量修正的时长),稳态节拍不变。
+        不等的情形(等了就是死等/白等): 开关关/模式非 startup;右臂没在跑
+        (单臂左测);右臂 B2_pick 无路点(按 _loop_right 的判据它本次不做
+        启动PBVS,回执永不来);回执已置位(右臂已量完,或停用/无参考/非
+        startup 模式秒回)。等待可软停;右臂启动中途失败=全线 abort,这里
+        随之抛 _Abort。可与 gate.share_startup 同开: 这里先等,稍后
+        _adopt_shared_startup 沿用 Δ 时回执已置位,不会再等第二遍。"""
+        gate = self.runner.cfg.get("gate") or {}
+        if not (bool(gate.get("left_wait_cal"))
+                and gate.get("mode") == "startup"):
+            return False
+        arms = getattr(self.runner, "arms", None) or {}
+        src = arms.get("armright")
+        if src is None or not self.runner.cfg["arms"]["armright"][
+                "actions"]["B2_pick"]["waypoints"]:
+            return False
+        evt = getattr(src, "startup_done", None)
+        if evt is None or evt.is_set():
+            return False
+        self.set_phase("wait_pbvs_cal")
+        self.say("左臂: 等右臂启动PBVS校准完再动(『校准期间左臂不动』已勾选)"
+                 " —— 回零/升降/吸取都排在校准之后,请勿按停止")
+        t0 = time.monotonic()
+        self._wait_evt(evt)
+        waited = round(time.monotonic() - t0, 2)
+        self.say(f"左臂: 右臂启动PBVS已收尾(等了 {waited}s),开始动作")
+        self.runner.runlog.event("startup_wait", self.arm, waited_s=waited)
+        return True
+
     def _startup_pbvs_run(self, obs_action: str, which: str, where: str):
         """启动PBVS(流水线3 右臂专用入口)。
         槽位记了独立观察位(obs_pose,右臂默认=B5点1 初始位): 自己回
@@ -2246,6 +2293,7 @@ class ArmLoop:
 
         home_done = False
         shared_done = False    # 启动误差跨臂共享只做一次(首轮,见下)
+        cal_waited = False     # 校准期间左臂不动也只做一次(首轮,见下)
         # 上一轮推②的完成状态(fin2 线程置位): 放下1摞前等托盘让位。
         # 注意不能用句柄直接 wait —— fin2 已把句柄收走,再 wait 会报
         # "不存在或已收尾"(15:07 实跑踩过)
@@ -2255,6 +2303,14 @@ class ArmLoop:
             self._cycle_t0 = time.time()
             self._cycle_phases, self._cycle_actions, self._cycle_gates = \
                 [], [], []
+            if not cal_waited:
+                # 校准期间左臂不动(gate.left_wait_cal,2026-12-03): 首轮一次,
+                # 排在所有动作之前(夹爪整形/启动回零/降中间点/吸取都算)——
+                # 右臂在观察位测码时,左臂与机构一动手,振动经机体传过去,
+                # 一次性定标的 Δ 就带着噪声进了全程。开关关着=空操作,
+                # 行为与原先逐位一致(右臂测量期间左臂并行吸第①摞)。
+                cal_waited = True
+                self._wait_right_cal()
             self.post_grip("start")
             if not home_done:
                 # 启动回零(每次运行仅一次): 保证"从最高点降 N 圈=中间点"

@@ -165,7 +165,7 @@ _KIND_CN = {"action": "动作", "move": "运动段", "cycle": "循环",
             "arm_config": "臂配置", "pipeline": "方案",
             "cutter": "裁剪机构", "round": "轮次",
             "startup_fix": "启动定标", "action_skip": "动作跳过",
-            "startup_share": "启动误差共享"}
+            "startup_share": "启动误差共享", "startup_wait": "校准等待"}
 
 _CUT_CN = {"lift_home": "升降回零", "lift_mid": "升降→中间",
            "push1": "推①剪切", "push2": "推②剪切·升"}
@@ -626,7 +626,7 @@ _ARM_STEPS = {
     "armleft": (
         ("$cut_home", ("cutter_home",)),
         ("$wait", ("wait_empty", "wait_center", "cutter_wait_push1",
-                   "cutter_wait_push2", "wait_pbvs_share")),
+                   "cutter_wait_push2", "wait_pbvs_share", "wait_pbvs_cal")),
         ("$pick", ("scan", "pick_hover", "pick_descend", "pick_press",
                    "pick_grab", "pick_retreat")),
         ("armleft|A1_transfer", ("A1_transfer",)),

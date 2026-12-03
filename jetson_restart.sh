@@ -5,7 +5,7 @@
 # 注意: 机构正在动作时先等它跑完; 服务启动只写驱动参数、不动机构。
 #       重启会清掉内存态 top_ref(免动判断), 下次流水线启动回零撞顶自动重建。
 # 密码不入库: 存在 ~/.jetson_pw (单行, 仅本机可读)
-JETSON=root@172.28.31.127
+JETSON=root@10.245.169.248
 PW=$(cat ~/.jetson_pw 2>/dev/null)
 if [[ -z "$PW" ]]; then
   echo "✗ 缺少 ~/.jetson_pw (Jetson root 密码, 单行文件, chmod 600)"; exit 1

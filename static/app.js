@@ -97,14 +97,20 @@ const API = {
   chPose:        () => fetch('/api/chassis/pose').then(r => r.json()),
   chLaser:       () => fetch('/api/chassis/laser').then(r => r.json()),
   chMap:         (refresh) => fetch(`/api/chassis/map?refresh=${refresh?'true':'false'}`).then(r => r.blob()),
-  chMoveTo:      (x, y, yaw, precise = true, mode = 0, speedRatio = null) =>
-    post('/api/chassis/move_to', { x, y, yaw, precise, mode, speed_ratio: speedRatio }),
+  chMoveTo:      (x, y, yaw, precise = true, mode = 0, speedRatio = null, slow = null) =>
+    post('/api/chassis/move_to', { x, y, yaw, precise, mode, speed_ratio: speedRatio,
+                                   slowdown: !!slow, slow_dist: slow ? slow.dist : 0.5,
+                                   slow_speed: slow ? slow.speed : 0.2 }),
   chRotate:      (a) => post('/api/chassis/rotate_to', { angle_rad: a }),
   chHome:        (dock) => post('/api/chassis/go_home', { dock }),
   chCancel:      () => post('/api/chassis/cancel', {}),
   chJoystick:    (dir, dur) => post('/api/chassis/joystick', { direction: dir, duration_ms: dur }),
   chSetPose:     (x, y, yaw) => post('/api/chassis/set_pose', { x, y, yaw }),
-  chRelocalize:  () => post('/api/chassis/relocalize', {}),
+  chRelocalize:  (rotate, timeout_s) => post('/api/chassis/relocalize', { rotate, timeout_s }),
+  chLocStatus:   () => fetch('/api/chassis/loc_status').then(r => {
+    if (!r.ok) return r.json().then(d => { throw new Error(d.detail || r.statusText); });
+    return r.json();
+  }),
   chMapSave:     () => post('/api/chassis/map_save', {}),
   chMapReload:   () => post('/api/chassis/map_reload', {}),
   chPois:        () => fetch('/api/chassis/pois').then(r => r.json()),
@@ -1525,11 +1531,93 @@ document.getElementById('btnChCancel').addEventListener('click', async () => {
   catch (e) { toast('取消失败: ' + e.message, 'error'); }
 });
 document.getElementById('btnChRefreshMap').addEventListener('click', () => refreshMap(true));
+// ---- 自动重定位(RecoverLocalizationAction):下发后轮询动作到结束,回显效果 ----
+// 2026-12-02 修复:此前下发的是 ManualRelocalizationAction —— 按 docs.slamtec.com
+// 那是"被人推着走的同时找回定位"的推车重定位,机器人自己不会动,所以按下去毫无反应。
+let chRelocBusy = false;
+function chRelocDone(st) {                 // 与后端 tour._status_done 同口径
+  if (typeof st === 'number') return st >= 4;       // 0 新建/1 执行/3 暂停/4 结束
+  if (typeof st === 'string') return !/(run|work|wait|new|start|pend|paus|busy)/i.test(st);
+  return false;
+}
+function chRelocDelta(p0, p1) {            // 重定位前后位姿差 = 这次修正了多少
+  if (!p0 || !p1 || !isFinite(p0.x) || !isFinite(p1.x)) return '';
+  const cm = Math.hypot(p1.x - p0.x, p1.y - p0.y) * 100;
+  let dy = ((p1.yaw - p0.yaw) * 180 / Math.PI % 360 + 540) % 360 - 180;
+  return ` · 位置修正 ${cm.toFixed(1)}cm / ${Math.abs(dy).toFixed(1)}°`;
+}
+async function chRelocWatch(r) {
+  const btn = document.getElementById('btnChRelocalize');
+  const line = document.getElementById('chRelocLine');
+  const t0 = Date.now();
+  const sec = () => ((Date.now() - t0) / 1000).toFixed(1) + 's';
+  const label = btn.textContent;
+  let fin = null, lost = false;
+  chRelocBusy = true;
+  btn.disabled = true;
+  btn.textContent = '⏳ 重定位中…';
+  try {
+    // 固件到 max_recover_time 才以失败结束动作,这里再留 15s 余量
+    while ((Date.now() - t0) / 1000 < r.timeout_s + 15) {
+      await new Promise(res => setTimeout(res, 500));
+      let d;
+      try { d = await API.chActionGet(r.action_id); } catch { continue; }
+      const a = d && d.action;
+      if (!a) { lost = true; break; }       // 底盘查无此动作(重启/被顶掉后清理)
+      if (chRelocDone(a.state ? a.state.status : a.status)) { fin = a.state || a; break; }
+      line.textContent = `⏳ 重定位进行中 ${sec()}${a.stage ? ' · ' + a.stage : ''}(要停请点 ⏹ 取消动作)`;
+    }
+  } finally {
+    chRelocBusy = false;
+    btn.disabled = false;
+    btn.textContent = label;
+  }
+  // 效果 = 重定位前(下发时快照) vs 现在(直查底盘)
+  let after = null;
+  try { after = await API.chLocStatus(); } catch {}
+  const q0 = r.quality_before, q1 = after ? after.quality : null;
+  const quality = (q0 == null && q1 == null) ? '' : ` · 定位质量 ${q0 ?? '?'}→${q1 ?? '?'}(0~100)`;
+  const moved = chRelocDelta(r.pose_before, after && after.pose);
+  if (fin) {
+    // 与后端 tour._result_ok 同口径:0/缺省/success 算成功,-2 或 aborted/cancelled 算取消,其余失败
+    const raw = fin.result, low = String(raw ?? '').toLowerCase();
+    const num = (raw == null || raw === '') ? NaN : Number(raw);
+    const reason = fin.reason ? '(' + fin.reason + ')' : '';
+    const bad = /fail|abort|cancel|error|time/.test(low);
+    const ok = num === 0 || isNaN(num) && !bad;      // NaN:缺省 或 英文状态串
+    const aborted = num === -2 || /abort|cancel/.test(low);
+    if (ok) {
+      line.textContent = `✅ 重定位成功 · 用时 ${sec()}${quality}${moved}`;
+      toast('重定位成功', 'success');
+    } else if (aborted) {
+      line.textContent = `⏹ 重定位已取消(或被新动作顶掉) · ${sec()}${quality}${moved}`;
+      toast('重定位已取消', 'info');
+    } else {
+      line.textContent = `❌ 重定位失败${reason} · 用时 ${sec()}${quality}${moved}`;
+      toast('重定位失败' + reason, 'error');
+    }
+  } else {
+    const why = lost ? '底盘已查不到该动作(底盘重启或被新动作顶掉)'
+                     : `超时 ${r.timeout_s + 15}s 动作仍未结束`;
+    line.textContent = `⚠ 重定位结果未知:${why}${quality}${moved}`;
+    toast('重定位结果未知', 'info');
+  }
+}
 document.getElementById('btnChRelocalize').addEventListener('click', async () => {
+  const line = document.getElementById('chRelocLine');
+  if (chRelocBusy) { toast('重定位进行中,要停请点 ⏹ 取消动作', 'info'); return; }
   if (!$chStatus.classList.contains('on')) { toast('底盘未连接', 'error'); return; }
-  if (!confirm('自动重定位:机器人将原地旋转扫描重建定位,确认执行?')) return;
-  try { await API.chRelocalize(); toast('已下发自动重定位', 'success'); }
-  catch (e) { toast('自动重定位失败: ' + e.message, 'error'); }
+  if (patrolRunning) { toast('巡逻运行中,请先停止巡逻再重定位', 'error'); return; }
+  const rotate = document.getElementById('chRelocMode').value !== 'still';
+  const timeoutS = Math.max(5, Math.min(120, +document.getElementById('chRelocTimeout').value || 30));
+  const what = rotate ? '机器人将原地旋转扫描,重新找回自己在地图里的位置'
+                      : '机器人原地不动,用当前激光重新匹配地图';
+  if (!confirm(`自动重定位(超时 ${timeoutS}s):${what}。\n请确认双臂已收好、周围留有旋转空间。确认执行?`)) return;
+  let r;
+  try { r = await API.chRelocalize(rotate, timeoutS); }
+  catch (e) { line.textContent = '❌ 下发失败: ' + e.message; toast('自动重定位失败: ' + e.message, 'error'); return; }
+  toast('已下发自动重定位', 'success');
+  await chRelocWatch(r);
 });
 document.getElementById('btnChMapSave').addEventListener('click', async () => {
   if (!$chStatus.classList.contains('on')) { toast('底盘未连接', 'error'); return; }
@@ -1630,12 +1718,16 @@ document.getElementById('btnPatrolStart').addEventListener('click', async () => 
   });
   const navMode = chNavModeVal();
   const speedR = chSpeedRatioVal();
-  const viaNote = (navMode ? `\n🛤️ ${chNavModeLabel()}:按底盘虚拟轨道贴线走` : '') + (speedR < 1 ? `\n🐢 速度比例 ${Math.round(speedR*100)}%` : '');
+  const slowC = chSlowCfg();
+  const viaNote = (navMode ? `\n🛤️ ${chNavModeLabel()}:按底盘虚拟轨道贴线走` : '') + (speedR < 1 ? `\n🐢 速度比例 ${Math.round(speedR*100)}%` : '')
+    + (slowC ? `\n🐌 到点减速:离点 ${slowC.dist}m 内降到 ${slowC.speed}m/s(每段)` : '');
   const solo = patrolQueue.filter(p => p.nav_mode === 0).map(p => p.name);
   const soloNote = solo.length ? `\n🗺️ 单独自动(不走轨道): ${solo.join('、')}` : '';
   if (!confirm(`开始循环巡逻:\n${seq}${viaNote}${soloNote}\n轮数 ${rounds === 0 ? '无限' : rounds},轮间等 ${pause}s,单段超时 ${timeout}s\n(后端执行,关浏览器也会继续;随时⏹停止)`)) return;
   try {
     const r = await API.chPatrolStart({ points, rounds, nav_mode: navMode, speed_ratio: speedR,
+                                          slowdown: !!slowC, slow_dist: slowC ? slowC.dist : 0.5,
+                                          slow_speed: slowC ? slowC.speed : 0.2,
                                           round_pause_s: pause, leg_timeout_s: timeout });
     toast(`巡逻已启动(${r.points} 点,日志 ${r.log_file})`, 'success');
     renderPatrolQueue();
@@ -1703,6 +1795,14 @@ const chSpeedRatioVal = () => {
   const sel = document.getElementById('chSpeedRatio');
   return sel ? (parseFloat(sel.value) || 1) : 1;
 };
+const chSlowCfg = () => {                 // 到点减速配置;关=返回 null
+  const on = document.getElementById('chSlowDown');
+  if (!on || !on.checked) return null;
+  const d = document.getElementById('chSlowDist'), v = document.getElementById('chSlowSpeed');
+  return { dist: Math.max(0.05, Math.min(3, parseFloat(d?.value) || 0.5)),
+           speed: Math.max(0.05, Math.min(1, parseFloat(v?.value) || 0.2)) };
+};
+const chSlowTag = () => { const c = chSlowCfg(); return c ? ` · 到点减速(${c.dist}m→${c.speed}m/s)` : ''; };
 const chUpNoYawOn = () => !!(document.getElementById('chUpNoYaw')?.checked);
 const chYawFor = (name, yaw) =>
   (chUpNoYawOn() && typeof name === 'string' && /^up/i.test(name)) ? null : yaw;
@@ -1745,6 +1845,29 @@ function chNavPick(title, onGo) {
     spd.value = localStorage.getItem('chSpeedRatio') || '1';
     spd.addEventListener('change', () => localStorage.setItem('chSpeedRatio', spd.value));
   }
+  const sOn = document.getElementById('chSlowDown');
+  const sD = document.getElementById('chSlowDist'), sV = document.getElementById('chSlowSpeed');
+  if (sOn && sD && sV) {
+    sOn.checked = localStorage.getItem('chSlowDown') === '1';
+    sD.value = localStorage.getItem('chSlowDist') || '0.5';
+    sV.value = localStorage.getItem('chSlowSpeed') || '0.2';
+    const slowSync = () => {           // 同步到底盘流水线协作页(两页共用这组设置)
+      localStorage.setItem('chSlowDown', sOn.checked ? '1' : '0');
+      localStorage.setItem('chSlowDist', sD.value);
+      localStorage.setItem('chSlowSpeed', sV.value);
+      // 协作运行/暂停中: 表单锁着(只读), 不动它 —— 下次启动时这组值随请求带上
+      if (typeof tuActive === 'function' && tuActive()) return;
+      const tOn = document.getElementById('tuSlowDown');
+      const tD = document.getElementById('tuSlowDist');
+      const tV = document.getElementById('tuSlowSpeed');
+      if (!tOn || !tD || !tV) return;
+      tOn.checked = sOn.checked; tD.value = sD.value; tV.value = sV.value;
+      if (typeof tuSettingsChanged === 'function') tuSettingsChanged();   // 落盘+校验
+    };
+    sOn.addEventListener('change', slowSync);
+    sD.addEventListener('change', slowSync);
+    sV.addEventListener('change', slowSync);
+  }
   }
 }
 document.getElementById('btnChMove').addEventListener('click', async () => {
@@ -1752,7 +1875,7 @@ document.getElementById('btnChMove').addEventListener('click', async () => {
   const y = parseFloat(document.getElementById('mvY').value);
   const yaw = document.getElementById('mvYaw').value;
   if (Number.isNaN(x) || Number.isNaN(y)) { toast('请输入 X/Y', 'error'); return; }
-  try { await API.chMoveTo(x, y, yaw === '' ? null : parseFloat(yaw), true, chNavModeVal(), chSpeedRatioVal()); toast('已下发导航' + (chNavModeVal() ? `(${chNavModeLabel()})` : '') + ` ${Math.round(chSpeedRatioVal()*100)}%速`, 'success'); }
+  try { await API.chMoveTo(x, y, yaw === '' ? null : parseFloat(yaw), true, chNavModeVal(), chSpeedRatioVal(), chSlowCfg()); toast('已下发导航' + (chNavModeVal() ? `(${chNavModeLabel()})` : '') + ` ${Math.round(chSpeedRatioVal()*100)}%速` + chSlowTag(), 'success'); }
   catch (e) { toast('导航失败: ' + e.message, 'error'); }
 });
 document.getElementById('btnChSpeedSet').addEventListener('click', async () => {
@@ -1952,7 +2075,7 @@ $mapImg.addEventListener('click', async (e) => {
     return;
   }
   const fire = async (mode, label) => {
-    try { await API.chMoveTo(x, y, null, true, mode, chSpeedRatioVal()); toast('已下发导航' + (label ? `(${label})` : '') + ` ${Math.round(chSpeedRatioVal()*100)}%速`, 'success'); }
+    try { await API.chMoveTo(x, y, null, true, mode, chSpeedRatioVal(), chSlowCfg()); toast('已下发导航' + (label ? `(${label})` : '') + ` ${Math.round(chSpeedRatioVal()*100)}%速` + chSlowTag(), 'success'); }
     catch (err) { toast('导航失败: ' + err.message, 'error'); }
   };
   if (!chNavModeVal()) {
@@ -2016,8 +2139,8 @@ function renderPoiList() {
     go.addEventListener('click', async () => {
       const fire = async (mode, label) => {
         try {
-          await API.chMoveTo(x, y, chYawFor(name, yaw), true, mode, chSpeedRatioVal());
-          toast(`已导航到 ${name}` + (chYawFor(name, yaw) === null ? '(不带朝向)' : '') + ` ${Math.round(chSpeedRatioVal()*100)}%速${label ? ` · ${label}` : ''}`, 'success');
+          await API.chMoveTo(x, y, chYawFor(name, yaw), true, mode, chSpeedRatioVal(), chSlowCfg());
+          toast(`已导航到 ${name}` + (chYawFor(name, yaw) === null ? '(不带朝向)' : '') + ` ${Math.round(chSpeedRatioVal()*100)}%速${label ? ` · ${label}` : ''}` + chSlowTag(), 'success');
         } catch (e) { toast('导航失败: ' + e.message, 'error'); }
       };
       const tip = `(${fmt(x, 2)}, ${fmt(y, 2)}, 朝向 ${fmt(yaw, 2)} rad)`;
@@ -2225,6 +2348,7 @@ document.getElementById('btnPoiImport').addEventListener('click', async () => {
 let chTimer = null;
 let chSlowTick = 0;
 const ACTION_STATUS = { 0: '新建', 1: '执行中', 2: '等待', 3: '暂停', 4: '结束' };
+const ACTION_NAME = { RecoverLocalization: '重定位', ManualRelocalization: '推车重定位' };
 function startChassisLoop() {
   stopChassisLoop();
   chSlowTick = 0;
@@ -2254,8 +2378,8 @@ function startChassisLoop() {
         document.getElementById('actionLine').textContent = '空闲';
         return;
       }
-      const name = (a.action_name || '').split('.').pop().replace(/Action$/, '')
-        || ('#' + a.action_id);
+      const raw = (a.action_name || '').split('.').pop().replace(/Action$/, '');
+      const name = ACTION_NAME[raw] || raw || ('#' + a.action_id);
       const st = a.state?.status ?? a.status;
       document.getElementById('actionLine').textContent =
         `${name} ${ACTION_STATUS[st] ?? st ?? ''}`;
@@ -2315,6 +2439,8 @@ const FL_PHASE_LABEL = {
   B0_pre: 'B0 预备', B1_approach: 'B1 到中间件', B2_pick: 'B2 取料',
   B3_transfer: 'B3 转移料仓', B4_place: 'B4 放料仓', B5_extra: 'B5 附加',
   gate_align: 'PBVS对准·中间件', gate_align2: 'PBVS对准·料仓',
+  pbvs_goto_obs: '启动PBVS·回观察位',
+  wait_pbvs_cal: '等右臂校准完(校准期间左臂不动)',
   wait_empty: '等中间件空', wait_filled: '等中间件有料', wait_center: '等中心区空闲',
   idle: '空闲', aborted: '已软停', failed: '失败',
 };
@@ -2362,6 +2488,7 @@ function flRender(r) {
   document.getElementById('flIter').value = g.iterations;
   document.getElementById('flFrames').value = g.frames;
   document.getElementById('flShareStartup').checked = !!g.share_startup;
+  document.getElementById('flLeftWaitCal').checked = !!g.left_wait_cal;
   document.getElementById('flRotProp').checked = g.rot_propagate !== false;
   document.getElementById('flIgnoreY').checked = !!g.ignore_y;
   document.getElementById('flRotAxis').value = g.rot_axis || 'any';
@@ -2442,9 +2569,17 @@ function flPBVSLayout(cfg) {
     ? '🦾 左臂 PBVS · 裁剪放料区(观察位 = A2 点2 · 启动时测一次,Δ 应用于本轮全部动作/轮次)'
     : '🦾 左臂 PBVS · 中间件(观察位 = A1 末点)';
   const rt = document.getElementById('flPBVSR1Title');
-  if (rt) rt.textContent = cutter
-    ? '🦿 右臂 PBVS · 裁剪取料位(观察位 = B2 点1 · 启动时测一次,Δ 应用于本轮全部动作/轮次)'
-    : '🦿 右臂 PBVS · 中间件(观察位 = B1 末点)';
+  // 裁剪方案右臂的启动顺序看有没有独立观察位(flow.py _loop_right):
+  //   记了 → 启动第一步 = 回观察位做启动PBVS,定标后才就位 B2 点1 等 FILLED;
+  //   没记 → 回退旧路: 先就位 B2 点1(兼作观察位),到位再测。
+  // 旧文案恒写"观察位 = B2 点1",记了独立观察位时与实际顺序相反(曾致误判)。
+  const rObs = cutter && cfg.arms && cfg.arms.armright &&
+               cfg.arms.armright.align && cfg.arms.armright.align.obs_pose;
+  if (rt) rt.textContent = !cutter
+    ? '🦿 右臂 PBVS · 中间件(观察位 = B1 末点)'
+    : (rObs && rObs.joints_deg
+      ? '🦿 右臂 PBVS · 裁剪取料位(观察位 = 独立记录位 · 启动第一步先回观察位测一次拿 Δ,定标后才就位 B2 点1 等 FILLED)'
+      : '🦿 右臂 PBVS · 裁剪取料位(观察位 = B2 点1 · 启动先就位 B2 点1,到位测一次拿 Δ 再等 FILLED)');
 }
 
 function flRefLine(id, items) {
@@ -2830,6 +2965,7 @@ document.getElementById('flSaveCfg').addEventListener('click', async () => {
               iterations: +document.getElementById('flIter').value,
               frames: +document.getElementById('flFrames').value,
               share_startup: document.getElementById('flShareStartup').checked,
+              left_wait_cal: document.getElementById('flLeftWaitCal').checked,
               rot_propagate: document.getElementById('flRotProp').checked,
               rot_axis: document.getElementById('flRotAxis').value,
               rot_min_deg: +document.getElementById('flRotMin').value || 0.5,
@@ -3404,6 +3540,11 @@ function tuFillSettings() {
   const nav = tuEl('chNavMode'), spd = tuEl('chSpeedRatio');
   tuEl('tuNavMode').value = nav ? nav.value : String(S.nav_mode);
   tuEl('tuSpeedRatio').value = spd ? spd.value : String(S.speed_ratio);
+  // 到点减速: 同样与底盘页共用一组记忆(那边加载时已按记忆填好)
+  const sOn = tuEl('chSlowDown'), sD = tuEl('chSlowDist'), sV = tuEl('chSlowSpeed');
+  tuEl('tuSlowDown').checked = sOn ? sOn.checked : !!S.slowdown;
+  tuEl('tuSlowDist').value = sD ? sD.value : String(S.slow_dist ?? 0.5);
+  tuEl('tuSlowSpeed').value = sV ? sV.value : String(S.slow_speed ?? 0.2);
 }
 function tuSettingsFromForm() {
   return {
@@ -3412,6 +3553,9 @@ function tuSettingsFromForm() {
     arm_order: tuEl('tuArmOrder').value,
     nav_mode: parseInt(tuEl('tuNavMode').value, 10) || 0,
     speed_ratio: parseFloat(tuEl('tuSpeedRatio').value) || 1,
+    slowdown: tuEl('tuSlowDown').checked,
+    slow_dist: Math.max(0.05, Math.min(3, parseFloat(tuEl('tuSlowDist').value) || 0.5)),
+    slow_speed: Math.max(0.05, Math.min(1, parseFloat(tuEl('tuSlowSpeed').value) || 0.2)),
     leg_timeout_s: parseInt(tuEl('tuLegTimeout').value, 10),
     arrive_tol_m: (parseFloat(tuEl('tuArriveTol').value) || 5) / 100,
     arrive_tol_deg: parseFloat(tuEl('tuArriveTolDeg').value),
@@ -3427,6 +3571,14 @@ function tuSettingsChanged() {
   localStorage.setItem('chSpeedRatio', tuEl('tuSpeedRatio').value);
   if (nav) nav.value = tuEl('tuNavMode').value;
   if (spd) spd.value = tuEl('tuSpeedRatio').value;
+  // 到点减速同步到底盘页(同一份记忆)
+  const sOn = tuEl('chSlowDown'), sD = tuEl('chSlowDist'), sV = tuEl('chSlowSpeed');
+  if (sOn) sOn.checked = tuEl('tuSlowDown').checked;
+  if (sD) sD.value = tuEl('tuSlowDist').value;
+  if (sV) sV.value = tuEl('tuSlowSpeed').value;
+  localStorage.setItem('chSlowDown', tuEl('tuSlowDown').checked ? '1' : '0');
+  localStorage.setItem('chSlowDist', tuEl('tuSlowDist').value);
+  localStorage.setItem('chSlowSpeed', tuEl('tuSlowSpeed').value);
 }
 
 // ---- 路线 ----
@@ -3718,10 +3870,14 @@ async function tuStart() {
   }
   const S = tuCfg.settings;
   const opt = id => tuEl(id).selectedOptions[0].textContent.trim();
+  const stopOnly = !(S.flow_rounds > 0);          // 每站流水线轮次=0: 只到位不跑流水线
   const lines = [
-    `路线: ${st.map(s => s.name + (s.work ? '' : '(停靠)')).join(' → ')}`,
-    `圈数 ${S.rounds || '∞'} · 每站流水线 ${S.flow_rounds} 轮 · 方案「${(rd.flow && rd.flow.active) || '-'}」`,
-    `导航: ${opt('tuNavMode')} / ${opt('tuSpeedRatio')}`,
+    `路线: ${st.map(s => s.name + ((s.work && !stopOnly) ? '' : '(停靠)')).join(' → ')}`,
+    (stopOnly
+      ? `圈数 ${S.rounds || '∞'} · 只到位不跑流水线(所有站只停靠,双臂保持收好)`
+      : `圈数 ${S.rounds || '∞'} · 每站流水线 ${S.flow_rounds} 轮 · 方案「${(rd.flow && rd.flow.active) || '-'}」`),
+    `导航: ${opt('tuNavMode')} / ${opt('tuSpeedRatio')}`
+      + (S.slowdown ? ` / 🐌 到点减速(离站 ${S.slow_dist}m 内降到 ${S.slow_speed}m/s)` : ''),
     ...rd.tour.warnings.map(w => '⚠ ' + w),
     '',
     '双臂会先摆到离开姿态(不在位时),然后出发。确认启动?',
@@ -3729,7 +3885,10 @@ async function tuStart() {
   if (!confirm(lines.join('\n'))) return;
   try {
     await API.tuStart({ nav_mode: parseInt(tuEl('tuNavMode').value, 10) || 0,
-                        speed_ratio: parseFloat(tuEl('tuSpeedRatio').value) || 1 });
+                        speed_ratio: parseFloat(tuEl('tuSpeedRatio').value) || 1,
+                        slowdown: tuEl('tuSlowDown').checked,
+                        slow_dist: Math.max(0.05, Math.min(3, parseFloat(tuEl('tuSlowDist').value) || 0.5)),
+                        slow_speed: Math.max(0.05, Math.min(1, parseFloat(tuEl('tuSlowSpeed').value) || 0.2)) });
     toast('协作已启动', 'success');
   } catch (e) { toast('启动失败: ' + e.message, 'error'); }
   tuPoll(true);
@@ -3820,7 +3979,8 @@ tuEl('tuOpenFlow').addEventListener('click', () => {
 });
 tuEl('tuRefreshLogs').addEventListener('click', tuLoadLogs);
 ['tuRounds', 'tuFlowRounds', 'tuArmOrder', 'tuLegTimeout', 'tuArriveTol',
- 'tuArriveTolDeg', 'tuArriveRetries', 'tuNavMode', 'tuSpeedRatio']
+ 'tuArriveTolDeg', 'tuArriveRetries', 'tuNavMode', 'tuSpeedRatio',
+ 'tuSlowDown', 'tuSlowDist', 'tuSlowSpeed']
   .forEach(id => tuEl(id).addEventListener('change', tuSettingsChanged));
 {
   const det = tuEl('tuLogs').closest('details');       // 展开日志详情时拉一次列表
