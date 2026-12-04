@@ -38,9 +38,12 @@ DEFAULTS: dict = {
     "cruise_clearance_mm": 40.0, # 越顶走廊 = 最高袋面 + clearance
     "press_mm": 0.0,             # 到位后下压(0..10,首跑默认 0)
     "max_press_mm": 10.0,
+    "lift_mm": 0.0,              # 吸完上抬: 下压的反方向(工具Z−),0=不抬
+                                  # (2026-12-04;上限见 pick_flow.LIFT_MAX_MM)
     "hold_s": 2.0,               # 到位保持(外部接真空窗口)
     "ghost_min_z_mm": 200.0,     # 近距鬼影(检测到自家夹爪)拒收线
-    "layer_mm": 25.0,            # 深度分层阈值
+    "layer_mm": 25.0,            # 层高差聚类阈值(左臂基座 Y 轴)
+    "bags_per_layer": 12,        # 满层袋数(固定位号 1..N,右→左)
     "max_horiz_m": 0.25,         # 水平行程上限
     "max_dz_m": 0.25,            # |袋z − 对准基准z| 上限
     "xy_res_tol_mm": 8.0,        # 段后 FK 验证容差
@@ -69,9 +72,11 @@ _CLAMP = {
     "hover_mm": (0.0, 50.0),
     "cruise_clearance_mm": (10.0, 150.0),
     "press_mm": (0.0, 10.0),
+    "lift_mm": (0.0, 150.0),
     "hold_s": (0.0, 30.0),
     "ghost_min_z_mm": (50.0, 1000.0),
     "layer_mm": (5.0, 100.0),
+    "bags_per_layer": (1, 60),
     "max_horiz_m": (0.05, 0.9),  # 11-30 放宽:整箱吸取跨幅大,先测可达性(满伸展~978mm)
     "max_dz_m": (0.05, 0.5),
     "xy_res_tol_mm": (2.0, 50.0),
@@ -119,8 +124,8 @@ def update_config(patch: dict) -> dict:
         if k in _CLAMP and isinstance(v, (int, float)):
             lo, hi = _CLAMP[k]
             v = float(min(max(float(v), lo), hi))
-            if k in ("speed",):
-                v = int(v)
+            if k in ("speed", "bags_per_layer"):
+                v = int(round(v))
         if k == "cam_role" and v not in ("left", "head", "right"):
             raise ValueError("cam_role 只能是 left/head/right")
         if k == "motion_mode" and v not in ("direct", "corridor"):

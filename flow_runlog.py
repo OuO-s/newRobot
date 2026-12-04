@@ -165,7 +165,9 @@ _KIND_CN = {"action": "动作", "move": "运动段", "cycle": "循环",
             "arm_config": "臂配置", "pipeline": "方案",
             "cutter": "裁剪机构", "round": "轮次",
             "startup_fix": "启动定标", "action_skip": "动作跳过",
-            "startup_share": "启动误差共享", "startup_wait": "校准等待"}
+            "startup_share": "启动误差共享", "startup_wait": "校准等待",
+            "intervention": "人工干预", "manual_wait": "等人工确认",
+            "manual_resume": "人工确认继续"}
 
 _CUT_CN = {"lift_home": "升降回零", "lift_mid": "升降→中间",
            "push1": "推①剪切", "push2": "推②剪切·升"}
@@ -174,7 +176,8 @@ _SCOPES = {
     "timeline": ("action", "move", "cycle", "gate_start", "gate_measure",
                  "gate_fix", "gate_result", "gate_fail", "scan", "vacuum",
                  "handoff", "start", "stop", "abort", "arm_end",
-                 "cutter", "round", "pipeline"),
+                 "cutter", "round", "pipeline", "intervention",
+                 "manual_wait", "manual_resume"),
     "cycles": ("cycle", "round"),
     "actions": ("action", "cycle", "vacuum", "gate_result", "cutter",
                 "round"),
@@ -242,11 +245,16 @@ SIM_RUN_ONLY = "cutter"         # 裁剪机构测试册的 start.only(自身不�
 SIM_RUN_LABEL = "裁剪机构测试(臂占位)"
 SIM_TIMING_RUNS = 5             # "最近几次" = 每臂最近 5 次实跑
 # 视觉吸取里"运动/检测"类子步的 phase。pick_grab 是真空保持窗不算运动 ——
-# 测试里由 runner.vacuum 按配置的 hold 计时(勾了"吸盘阀同步动作"则真动阀)
+# 测试里由 runner.vacuum 按配置的 hold 计时(勾了"吸盘阀同步动作"则真动阀)。
+# pick_lift / pick_retreat = 吸完上抬(下压反方向)/ 沿下探来路原路退回
+# (2026-12-04): 都在 pick_grab **之后**,仍属同一次吸取的运动段,所以
+# _pick_runs 遇 pick_grab 不收口。
 PICK_MOVE_PHASES = ("scan", "pick_hovermove", "pick_hover",
-                    "pick_descend", "pick_press")
-# 无实拍样本时的视觉吸取占位(phase, 秒)
-SIM_DEFAULT_PICK = (("scan", 1.0), ("pick_hover", 2.0), ("pick_press", 0.4))
+                    "pick_descend", "pick_press", "pick_lift",
+                    "pick_retreat")
+# 无实拍样本时的视觉吸取占位(phase, 秒;退回段与下探直线同量级)
+SIM_DEFAULT_PICK = (("scan", 1.0), ("pick_hover", 2.0), ("pick_press", 0.4),
+                    ("pick_retreat", 2.0))
 
 
 def _median(v) -> float:
@@ -309,7 +317,8 @@ def _run_head(path: Path, n: int = 8):
 def _pick_runs(phases):
     """cycle.phases → 每次视觉吸取的 (phase 序列, 各 phase 耗时),不含
     pick_grab。以 "scan" 起头,其后连续的吸取运动类 phase 算一次;遇到
-    别的 phase(动作名/等待/…)即收口。"""
+    别的 phase(动作名/等待/…)即收口。pick_grab(真空保持窗)既不计入也
+    不收口 —— 它后面还可能跟着 pick_retreat(原路退回,属同一次吸取)。"""
     out, cur = [], None
     for p, d in phases:
         if p == "scan":
@@ -321,8 +330,10 @@ def _pick_runs(phases):
         if p in PICK_MOVE_PHASES:
             cur[0].append(str(p))
             cur[1].append(float(d) if _num(d) else 0.0)
+        elif p == "pick_grab":
+            continue                 # 保持窗: 不算运动,但本次吸取还没完
         else:
-            out.append(cur)        # pick_grab/动作名 = 本次吸取运动段结束
+            out.append(cur)          # 动作名/等待 = 本次吸取运动段结束
             cur = None
     if cur:
         out.append(cur)
@@ -587,9 +598,24 @@ def _row(r: dict) -> list:
         status = str(r.get("mode"))
         detail = f'容差={r.get("tol_xy_mm")}/{r.get("tol_z_mm")}mm'
     elif k == "scan":
-        name = f'目标#{r.get("target_order")}'
+        name = (f'目标{r.get("label")}'
+                if r.get("label") else f'目标#{r.get("target_order")}')
         detail = (f'{r.get("cls")} 层{r.get("layer")} z={r.get("z_mm")}mm '
                   f'共{r.get("rows")}行 p_base={r.get("p_base_mm")}mm')
+    elif k == "intervention":
+        b = r.get("bag") or {}
+        name = f'需人工干预#{r.get("signal_id")}'
+        status = str(r.get("code") or "")
+        detail = (f'{b.get("label") or "?"} aim={r.get("aim_mm")}mm '
+                  f'{r.get("message") or r.get("reason") or ""}')
+    elif k == "manual_wait":
+        name = f'挂起等人工#{r.get("signal_id")} 袋{r.get("label")}'
+        status = "流水线暂停"
+        detail = f'袋 {r.get("label")} 直线规划不出: {r.get("reason")}'
+    elif k == "manual_resume":
+        name = "人工确认继续"
+        status = "跳过这袋"
+        detail = f'袋 {r.get("label")} 本次运行不再吸: {r.get("reason")}'
     elif k == "vacuum":
         name = f'{r.get("event")}'
         dur = r.get("duration_s")
@@ -626,9 +652,11 @@ _ARM_STEPS = {
     "armleft": (
         ("$cut_home", ("cutter_home",)),
         ("$wait", ("wait_empty", "wait_center", "cutter_wait_push1",
-                   "cutter_wait_push2", "wait_pbvs_share", "wait_pbvs_cal")),
-        ("$pick", ("scan", "pick_hover", "pick_descend", "pick_press",
-                   "pick_grab", "pick_retreat")),
+                   "cutter_wait_push2", "wait_pbvs_share", "wait_pbvs_cal",
+                   "wait_manual_check")),      # 袋不可达·挂起等人工确认
+        ("$pick", ("scan", "rescan", "pick_hover", "pick_descend",
+                   "pick_press", "pick_grab", "pick_lift",
+                   "pick_retreat")),
         ("armleft|A1_transfer", ("A1_transfer",)),
         ("$gate_align", ("gate_align",)),
         ("armleft|A2_place", ("A2_place",)),

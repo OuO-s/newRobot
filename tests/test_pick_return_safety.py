@@ -424,6 +424,315 @@ def t_scan_endpoint():
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+# ---------------------------------------------------------------- 8) 流水线原路退回
+def _flow_loop(cfg, arm, fail=()):
+    """真实 flow.ArmLoop.scan_and_pick/_pick_candidate/_pick_retreat +
+    真实 FlowRunner;只换 硬件原语/扫描/配置(臂位姿由虚拟臂跟随目标)。"""
+    import flow
+    rn = flow.FlowRunner()
+    rn.robot = object()
+
+    class _RL:
+        def __init__(self):
+            self.events = []
+
+        def event(self, kind, arm=None, **kw):
+            self.events.append((kind, arm, kw))
+
+        def line(self, s):
+            pass
+    rn.runlog = _RL()
+    lo = flow.ArmLoop(rn, "armleft")
+    lo.end_pose = lambda: {"position": list(arm.pos),
+                           "orientation": pf.rpy_to_quat(arm.rpy)}
+    calls = []
+
+    def move_target(pos_m, rpy_deg, name="move", **kw):
+        calls.append((name, [round(float(v), 4) for v in pos_m]))
+        if name in fail:                      # 指定段逆解失败(臂不动)
+            e = flow.RobotError(f"{name}: 逆解规划失败: IK failed at waypoint 3")
+            e.plan_failed = True
+            raise e
+        arm.pos, arm.rpy = [float(v) for v in pos_m], [float(v) for v in rpy_deg]
+    lo.move_target = move_target
+    rn.vacuum = lambda a, ev, vac=None, hold_s=None: calls.append(("vac", ev))
+    lo._scan_for_pick = lambda pcfg, from_current, rescan=False: [
+        {"order": 1, "layer": 1, "slot": 3, "label": "L1-3", "cls": "back",
+         "conf": 0.9, "z_mm": 300.0, "p_base": [0.02, -0.20, 0.62]}]
+    orig = pick_store.load_config
+    pick_store.load_config = lambda: cfg
+    return rn, lo, calls, (lambda: setattr(pick_store, "load_config", orig))
+
+
+def _flow_cfg(**over):
+    c = {"residual_mm": [1.64, 89.62, 0.0], "per_bag_residual_mm": {},
+         "hover_mm": 6.0, "max_horiz_m": 0.8, "max_dz_m": 0.35,
+         "cruise_clearance_mm": 40.0, "motion_mode": "direct", "align": None,
+         "press_mm": 5.0, "vacuum": {"mode": "valve"}, "hold_s": 0.0,
+         "return_mode": "safe", "settle_s": 0.0}
+    c.update(over)
+    return c
+
+
+def _retreat_calls(calls):
+    """回程段 [(段名, 目标位置)],按调用顺序。"""
+    return [c for c in calls if c[0].startswith("pick_retreat")]
+
+
+def t_flow_retreat():
+    START = [0.13, 0.285, 0.636]
+    RP = [90.6, -11.3, -1.3]
+    aim = [round(0.02 + 0.00164, 4), round(-0.20 + 0.08962, 4),
+           round(0.62 + 0.006, 4)]
+
+    def run(cfg, fail=()):
+        arm = FakeArm(START, RP, SCAN_Q)
+        rn, lo, calls, undo = _flow_loop(cfg, arm, fail)
+        err = None
+        try:
+            lo.scan_and_pick(from_current=True)
+        except Exception as e:                        # noqa: BLE001
+            err = e
+        finally:
+            undo()
+        return arm, lo, calls, err
+
+    # (a) direct + 下压: 吸完先沿吸嘴轴退回下压量,再一段直线回下探前位姿
+    arm, lo, calls, err = run(_flow_cfg())
+    names = [c[0] for c in calls]
+    check("flow direct: 无异常", err is None, repr(err))
+    check("flow direct: 调用顺序 = direct, press, vac, 回程×2",
+          names == ["direct", "press", "vac", "pick_retreat1", "pick_retreat2"],
+          str(names))
+    check("flow direct: vac(真空)先于任何回程段", names.index("vac") < names.index(
+        "pick_retreat1"))
+    rc = _retreat_calls(calls)
+    check("flow direct: 回程第 1 段 = 下探终点(先沿吸嘴轴退回下压量)",
+          rc[0] and rc[0][1] == [round(v, 4) for v in aim], f"{rc} aim={aim}")
+    check("flow direct: 回程第 2 段 = 下探前位姿(A1 末点)",
+          rc[1] and rc[1][1] == [round(v, 4) for v in START], str(rc))
+    check("flow direct: 回程目标全部来自下探来路/下探前位姿",
+          all(p in ([round(v, 4) for v in START], [c[1] for c in calls if c[0] == "direct"][0],
+                    [c[1] for c in calls if c[0] == "press"][0]) for _, p in rc), str(rc))
+    check("flow direct: 最终停在下探前位姿", close(arm.pos, START, 1e-9), str(arm.pos))
+    check("flow direct: 最终相位 pick_retreat", lo.phase == "pick_retreat", lo.phase)
+    check("flow direct: 日志说明原路退回",
+          any("原路退回" in m for m in lo.log), str(list(lo.log)[-3:]))
+
+    # (b) return_mode=none: 吸完即止,示教动作从袋位接管(旧行为)
+    arm, lo, calls, err = run(_flow_cfg(return_mode="none"))
+    check("flow none: 吸完不动,无回程段", err is None and lo.phase == "pick_grab"
+          and not _retreat_calls(calls)
+          and [c[0] for c in calls] == ["direct", "press", "vac"], str(calls))
+
+    # (c) 回程规划失败: 停线(异常上抛),失败之后零运动,真空已开
+    arm, lo, calls, err = run(_flow_cfg(), fail=("pick_retreat2",))
+    check("flow fail: 回程规划失败 → RobotError 上抛(停线)",
+          isinstance(err, pf.RobotError) and "pick_retreat2" in str(err), repr(err))
+    check("flow fail: 失败后不再有回程段/不动臂",
+          _retreat_calls(calls) and all(c[0] != "pick_retreat3" for c in calls)
+          and not close(arm.pos, START, 1e-9), str([c[0] for c in calls]))
+    check("flow fail: 失败前真空已开", ("vac", "grab") in calls, str(calls))
+
+    # (d) 显式 corridor: 逆序 退 horizontal → lift → 下探前位姿
+    arm, lo, calls, err = run(_flow_cfg(motion_mode="corridor", press_mm=0.0))
+    names = [c[0] for c in calls]
+    appr = [c[1] for c in calls if c[0] in ("lift", "horizontal", "descend")]
+    check("flow corridor: 吸完逆序退 horizontal → lift → 下探前位姿",
+          err is None
+          and names == ["lift", "horizontal", "descend", "vac",
+                        "pick_retreat1", "pick_retreat2", "pick_retreat3"]
+          and [c[1] for c in _retreat_calls(calls)] == [appr[1], appr[0],
+                                                        [round(v, 4) for v in START]],
+          f"{names} {[c[1] for c in _retreat_calls(calls)]}")
+
+    # (e) 报告/SIM 记账: pick_grab 不收口,pick_retreat 计入同一次吸取
+    import flow_runlog
+    names, durs = flow_runlog._pick_runs(
+        [("scan", 1.0), ("pick_hover", 2.0), ("pick_press", 0.3),
+         ("pick_grab", 0.5), ("pick_lift", 0.6), ("pick_retreat", 1.8),
+         ("A2_place", 3.0)])[0]
+    check("runlog: pick_lift/pick_retreat 计入吸取运动段(不含 pick_grab)",
+          names == ["scan", "pick_hover", "pick_press", "pick_lift",
+                    "pick_retreat"]
+          and close(durs, [1.0, 2.0, 0.3, 0.6, 1.8], 1e-9), f"{names} {durs}")
+    old = flow_runlog._pick_runs([("scan", 1.0), ("pick_hover", 2.0),
+                                  ("pick_press", 0.3), ("pick_grab", 0.5),
+                                  ("A2_place", 3.0)])
+    check("runlog: 旧日志(无回程)分段不变",
+          len(old) == 1 and old[0][0] == ["scan", "pick_hover", "pick_press"]
+          and close(old[0][1], [1.0, 2.0, 0.3], 1e-9), str(old))
+    check("runlog: 两次吸取各算各的(回程不串到下一次)",
+          len(flow_runlog._pick_runs(
+              [("scan", 1), ("pick_hover", 2), ("pick_grab", 0.5),
+               ("pick_retreat", 1), ("A2_place", 3), ("A1_transfer", 2),
+               ("scan", 1), ("pick_hover", 2), ("pick_grab", 0.5),
+               ("pick_retreat", 1), ("A2_place", 3)])) == 2)
+    check("runlog: 无实拍样本时的默认序列含回程",
+          [ph for ph, _ in flow_runlog.SIM_DEFAULT_PICK][-1] == "pick_retreat"
+          and "pick_retreat" in flow_runlog.PICK_MOVE_PHASES)
+    steps = dict(flow_runlog._ARM_STEPS)["armleft"]
+    check("runlog: 报告大步 $pick 归并含 pick_lift/pick_retreat",
+          {"pick_lift", "pick_retreat"} <= set(dict(steps)["$pick"]),
+          str(dict(steps)["$pick"]))
+
+    # (f) 网页相位文案/步骤说明已接
+    js = (Path(__file__).resolve().parent.parent / "static" / "app.js") \
+        .read_text(encoding="utf-8")
+    import flow as _flow
+    labels = js.split("const FL_PHASE_LABEL")[1][:700]
+    check("ui: FL_PHASE_LABEL 有 pick_lift/pick_retreat 文案",
+          "pick_retreat:" in labels and "pick_lift:" in labels)
+    check("ui: 裁剪/经典两套步骤说明都列了 上抬+原路退回,不再写'吸完不抬升'",
+          js.count("['⑥ 原路退回'") == 2 and js.count("['⑤ 上抬'") == 2
+          and "吸完不抬升" not in js)
+    check("sim: SIM 占位文案有 pick_lift/pick_retreat",
+          "pick_retreat" in _flow._SIM_PICK_TXT and "pick_lift" in _flow._SIM_PICK_TXT)
+
+
+# ---------------------------------------------------------------- 9) 吸完上抬
+def t_lift():
+    RP = [90.6, -11.3, -1.3]
+    t = pf.rpy_deg_to_R(*RP) @ np.array([0.0, 0.0, 1.0])       # 工具 Z+(吸嘴朝向)
+
+    # (a) 几何: 上抬 = 下压的严格反方向;距离钳位
+    now = {"position": [0.02, -0.11, 0.626], "orientation": pf.rpy_to_quat(RP)}
+    pos, rpy = pf.lift_target(now, 50.0)
+    want = [now["position"][i] - 0.05 * t[i] for i in range(3)]
+    check("lift: 目标 = 当前位 − 上抬量×工具Z+", close(pos, want, 1e-12), f"{pos} vs {want}")
+    check("lift: 姿态不变", close(rpy, RP, 1e-6), str(rpy))
+    press = [now["position"][i] + 0.005 * t[i] for i in range(3)]      # 先下压 5mm
+    back, _ = pf.lift_target({"position": press, "orientation": pf.rpy_to_quat(RP)}, 50.0)
+    net = [back[i] - now["position"][i] for i in range(3)]
+    check("lift: 下压 5 再上抬 50 = 净离袋面 45mm(沿吸嘴轴)",
+          close(net, [-0.045 * t[i] for i in range(3)], 1e-12), str(net))
+    far, _ = pf.lift_target(now, 500.0)
+    check("lift: 距离钳位到上限 150mm",
+          close([far[i] - now["position"][i] for i in range(3)],
+                [-0.15 * t[i] for i in range(3)], 1e-12))
+    check("lift: 配置默认 0(不改变现有行为)、钳位范围已登记",
+          pick_store.DEFAULTS.get("lift_mm") == 0.0
+          and pick_store._CLAMP.get("lift_mm") == (0.0, pf.LIFT_MAX_MM))
+
+    # (b) 来路改写: 袋面高度的档位换成抬起点
+    D, P, L = ([0.1, 0.1, 0.5], "d"), ([0.1, 0.1, 0.495], "p"), ([0.1, 0.145, 0.5], "L")
+    path = [D, P]
+    pf.lift_replaces_bag_level(path, L[0], "r", pressed=True)
+    check("lift: 来路 [下探,下压] → [抬起点]", path == [(L[0], ["r"])], str(path))
+    path = [D]
+    pf.lift_replaces_bag_level(path, L[0], "r", pressed=False)
+    check("lift: 来路 [下探] → [抬起点]", path == [(L[0], ["r"])], str(path))
+    H, UP = ([0.1, 0.1, 0.84], "h"), ([0.3, 0.3, 0.84], "u")
+    path = [UP, H, D, P]
+    pf.lift_replaces_bag_level(path, L[0], "r", pressed=True)
+    check("lift: corridor 来路保留更高的档位,只换袋面两档",
+          [p for p, _ in path] == [UP[0], H[0], L[0]], str(path))
+    # 吸取页 PickJob._run_seg 会自动记录走过的段 → 来路末尾已带着上抬段本身
+    path = [D, P, L]
+    pf.lift_replaces_bag_level(path, L[0], "r", pressed=True)
+    check("lift: 来路已带上抬段(吸取页自动记录)→ 先摘掉再改写",
+          path == [(L[0], ["r"])], str(path))
+    path = [D, L]
+    pf.lift_replaces_bag_level(path, L[0], "r", pressed=False)
+    check("lift: 无下压 + 已带上抬段 → [抬起点]", path == [(L[0], ["r"])], str(path))
+    path = [UP, H, D, P, L]
+    pf.lift_replaces_bag_level(path, L[0], "r", pressed=True)
+    check("lift: corridor + 已带上抬段 → 保留 [升,平移] + 抬起点",
+          [p for p, _ in path] == [UP[0], H[0], L[0]], str(path))
+
+    # (c) 吸取页: 吸完上抬后直接回扫描位,不回降袋面
+    START = list(SCAN_POS)
+    def run(over, fail=None):
+        arm = FakeArm(START, SCAN_RPY, SCAN_Q)
+        if fail:
+            arm.fail_when = fail
+        j = mk_job(mk_cfg(lift_mm=50.0, **over), arm, bag_index=2)
+        j.run()
+        return arm, j
+    arm, j = run({})
+    names = [n for n, *_ in arm.plans]
+    check("page lift: 顺序 = direct, press, lift_off, return-1(直回扫描位)",
+          j.phase == "done"
+          and names == ["direct", "press", "lift_off", "return-1"], str(names))
+    aim = [p for n, p, r, b in arm.plans if n == "direct"][0]
+    lifted = [p for n, p, r, b in arm.plans if n == "lift_off"][0]
+    check("page lift: 抬起点 = 袋位 − (上抬−下压)×工具Z+",
+          close(lifted, [aim[i] - 0.045 * t[i] for i in range(3)], 1e-9),
+          f"{lifted} aim={aim}")
+    check("page lift: 回程目标只有扫描位(没有降回 aim 的段)",
+          [p for n, p, r, b in arm.plans if n.startswith("return")]
+          == [[round(v, 4) for v in START]])
+    check("page lift: 最终停在扫描位", close(arm.pos, START, 1e-9), str(arm.pos))
+
+    arm, j = run({"return_mode": "none"})
+    check("page lift: 返回=不动 时 上抬照做,停在抬起点",
+          j.phase == "done"
+          and [n for n, *_ in arm.plans] == ["direct", "press", "lift_off"]
+          and close(arm.pos, lifted, 1e-9), f"{j.phase} {[n for n, *_ in arm.plans]}")
+
+    arm = FakeArm(START, SCAN_RPY, SCAN_Q)
+    j = mk_job(mk_cfg(lift_mm=50.0), arm, bag_index=2, dry_run=True)
+    j.run()
+    check("page lift: 干跑只报参数、臂零运动、不规划上抬/回程",
+          j.phase == "done" and not arm.moves
+          and not any(n in ("lift_off",) or n.startswith("return")
+                      for n, *_ in arm.plans)
+          and any("lift_off(干跑)" in m for m in j.log),
+          f"{j.phase} {[n for n, *_ in arm.plans]}")
+
+    arm, j = run({}, fail=lambda n, p, r: n == "lift_off")
+    check("page lift: 上抬段规划失败 → 任务失败,之后不返回",
+          j.phase == "failed" and "逆解规划失败" in (j.error or "")
+          and not any(n.startswith("return") for n, *_ in arm.plans),
+          f"{j.phase} {j.error}")
+
+    # (d) 流水线: 吸完上抬 → 原路退回 A1 末点
+    FS = [0.13, 0.285, 0.636]
+    def frun(over):
+        arm = FakeArm(FS, RP, SCAN_Q)
+        rn, lo, calls, undo = _flow_loop(_flow_cfg(lift_mm=50.0, **over), arm)
+        err = None
+        try:
+            lo.scan_and_pick(from_current=True)
+        except Exception as e:                        # noqa: BLE001
+            err = e
+        finally:
+            undo()
+        return arm, lo, calls, err
+    arm, lo, calls, err = frun({})
+    names = [c[0] for c in calls]
+    check("flow lift: 顺序 = direct, press, vac, pick_lift, pick_retreat1(直回 A1 末点)",
+          err is None
+          and names == ["direct", "press", "vac", "pick_lift", "pick_retreat1"],
+          str(names))
+    f_aim = [c[1] for c in calls if c[0] == "direct"][0]
+    f_lift = [c[1] for c in calls if c[0] == "pick_lift"][0]
+    check("flow lift: 抬起点 = 袋位 − (上抬−下压)×工具Z+",
+          close(f_lift, [round(f_aim[i] - 0.045 * t[i], 4) for i in range(3)], 3e-4),
+          f"{f_lift} aim={f_aim}")
+    check("flow lift: 回程只回 A1 末点,不降回袋面",
+          [c[1] for c in calls if c[0].startswith("pick_retreat")]
+          == [[round(v, 4) for v in FS]]
+          and lo.phase == "pick_retreat" and close(arm.pos, FS, 1e-9))
+    arm, lo, calls, err = frun({"return_mode": "none"})
+    check("flow lift: 返回=不动 时 上抬照做,停在该相位(A2 从抬起点接管)",
+          err is None and lo.phase == "pick_lift"
+          and [c[0] for c in calls] == ["direct", "press", "vac", "pick_lift"]
+          and close([round(v, 4) for v in arm.pos], f_lift, 1e-9),
+          f"{lo.phase} {[c[0] for c in calls]} arm={arm.pos} lift={f_lift}")
+
+    # (e) 上抬=0(默认): 行为与加上抬之前逐位一致
+    arm = FakeArm(FS, RP, SCAN_Q)
+    rn, lo, calls, undo = _flow_loop(_flow_cfg(lift_mm=0.0), arm)
+    try:
+        lo.scan_and_pick(from_current=True)
+    finally:
+        undo()
+    check("flow lift: 上抬 0 → 没有 pick_lift,回程仍先退回下压量",
+          [c[0] for c in calls] == ["direct", "press", "vac", "pick_retreat1",
+                                   "pick_retreat2"], str([c[0] for c in calls]))
+
+
 def main():
     t_quat()
     t_return_direct()
@@ -436,6 +745,8 @@ def main():
     t_same_pose()
     t_precheck()
     t_scan_endpoint()
+    t_flow_retreat()
+    t_lift()
     print()
     if FAILS:
         print(f"FAILED {len(FAILS)}: {FAILS}")

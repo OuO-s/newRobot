@@ -18,11 +18,28 @@ ik_helper 此时把 target 解释为上报系,与几何自洽。
 校正后残差/姿态/基准才生效。
 
 安全返回(return_mode=safe, 2026-11-30): 吸完把实跑走过的笛卡尔段
-**逆序原路重走**回到下探前位姿。没有替代路径/几何抄近道 —— 整箱实测
-布局是竖直摞、袋面朝手臂、两列交错(近列比远列靠前 ~95mm),且扫描位
-z 可低于袋堆顶: "原地竖直抬升"会穿过上方近列袋,corridor 的越顶高度
-(最高袋**中心** z+clearance)会从顶层袋上半部穿过。这两种走法只适用
-于敞口朝上、俯身下取的料仓,用在竖直摞上之前必须先想清楚几何。
+**逆序原路重走**回到下探前位姿。没有替代路径/几何抄近道 —— 唯一已知
+可走的就是刚下来的那条直线(用户 2026-12-04: 直接吸取 + 原路返回是
+安全的,回退到别的走法反而可能出问题)。
+
+吸完上抬(lift_mm>0, 2026-12-04): 保持(真空)之后、返回之前,沿**下压的
+反方向**(工具 Z− = 吸嘴轴向上)从当前位抬起 lift_mm,姿态不变;流水线同。
+抬起后来路里袋面高度的档位换成抬起点(lift_replaces_bag_level),回程从
+抬起点直接去下一档 —— 回程线只比来路更远离袋面(靠袋一端最多高
+"上抬−下压"),横向位置与来路一致。
+
+坐标轴更正(2026-12-04,URDF y2_p_dt_710vg 核实): 左臂基座系 **y 才是
+上下高度轴**(+y 向上),z 是横向(朝机器人左),腕相机在扫描位竖直向下看
+—— 整箱是平放分层(5 层×12 袋)。旧注释里"竖直摞、袋面朝手臂、两列
+交错、扫描位 z 低于袋堆顶"是把 z 当成了高度轴的误读。由此:
+  • 分层排序改按 y(见 order_bags);
+  • "分段走廊"(lift/水平/descend 沿 z)在这个布局下其实是**贴着袋面的
+    横向平移**,会掠过整排袋/箱壁 —— 不再作为直达规划失败时的自动退路
+    (物料检测页: 发人工干预信号并停在当前位;流水线: 挂起等人工确认,
+    确认后跳过这袋吸下一袋,见 flow.FlowRunner.hold_for_manual_check),
+    只保留给页面里人工显式选择;
+  • hover_mm / 残差 z 分量历史上都加在 z(横向)上,校准残差已把它吸收,
+    数值语义不动(改了会让已校正的落点偏 6mm)。
 """
 from __future__ import annotations
 
@@ -37,6 +54,7 @@ from collections import deque
 import cv2
 import numpy as np
 
+import intervention
 import pick_store
 import speed_store
 from cartesian import IkServer, plan_cartesian_path
@@ -52,7 +70,46 @@ class _Abort(Exception):
 
 
 class _PlanFail(RobotError):
-    """规划(逆解)失败 —— 唯一允许降级重试(越顶→层内)的失败类型。"""
+    """规划(逆解)失败。"""
+
+
+class PickUnreachableError(RobotError):
+    """目标袋直线规划不可达(禁止退回分段走廊),需人工干预。"""
+
+    def __init__(self, row: dict | None, aim=None, reason: str = "",
+                 signal: dict | None = None):
+        self.bag = intervention.format_bag_info(row)
+        self.aim_m = [float(v) for v in aim] if aim is not None else None
+        self.reason = str(reason or "")
+        self.signal = signal
+        msg = (signal.get("message") if isinstance(signal, dict)
+               and signal.get("message")
+               else intervention.format_unreachable_message(
+                   self.bag, self.reason))
+        super().__init__(msg)
+
+
+def _bag_tag(row: dict) -> str:
+    """面向日志/提示的袋标号,如 'L1-9(#1)'(兼容无 slot 的旧扫描行)。"""
+    label = row.get("label")
+    order = row.get("order")
+    if label:
+        return f"{label}(#{order})" if order is not None else str(label)
+    layer = row.get("layer")
+    if layer is not None and order is not None:
+        return f"#{order}(L{layer})"
+    return f"#{order}" if order is not None else "?"
+
+
+def per_bag_residual(cfg: dict, row: dict) -> np.ndarray:
+    """取分袋残差(优先按固定标号 L层-位,兼容旧顺位号 order),返回米。"""
+    tbl = cfg.get("per_bag_residual_mm") or {}
+    per = None
+    if row.get("label") is not None:
+        per = tbl.get(str(row["label"]))
+    if per is None and row.get("order") is not None:
+        per = tbl.get(str(row["order"]))
+    return np.array(per, float) / 1000.0 if per else np.zeros(3)
 
 
 # ===========================================================================
@@ -174,37 +231,75 @@ def bag_points(detections, T_base_ee, T_ee_cam, session,
     return rows, rejected
 
 
-def order_bags(rows, flange_xy, layer_mm=25.0):
-    """编号规则(2026-10-20 多袋实测修正):按**基座系高度 p_base[2]**聚类
-    分层(相邻差 >layer_mm 开新层),最高层先吸(自上而下);层内按
-    e_left = ẑ×d̂(d̂ = 法兰→袋群均值 水平方向)投影从左到右。
-    ⚠ 旧版沿袭⑭用相机深度 z_mm 分层——那是俯视桌面堆叠的假设(离相机近
-    =堆顶);腕相机正视货架时各层深度几乎相同(实测 348/349/349mm 全进
-    L0),层内 xy 投影差被毫米级噪声淹没 → 编号每次扫描随机洗牌,实测
-    "吸1去了3、吸3去了1"。层号 0 = 最高层。"""
+def order_bags(rows, flange_xy=None, layer_mm=25.0,
+               bags_per_layer=12, arm="armleft"):
+    """整箱分层与固定位号排序(2026-12-04 修正)。
+    坐标事实(URDF y2_p_dt_710vg): 左臂基座系 **+y 向上**(腕相机在扫描位
+    光轴 = 基座 -y,竖直向下看平放分层的袋子)、+z 朝机器人左;右臂 +y 向下、
+    +z 朝机器人右。旧版把 p_base[2](横向)当高度分层 —— 整箱 12 袋两两相距
+    35~75mm 全大于阈值,每袋各成一层,顺序成了"从左往右、上下排交替"。
+    规则:
+    - 分层: 高度 = ±p_base[1],相邻高度差 > layer_mm 开新层;层号 1 起
+      (L1 = 当前最高层,L2 往下)。同层袋高差可以到十几 mm,层距实测 ≈45mm。
+    - 层内吸取顺序: 严格从右到左、不分排 —— 左臂 p_base[2] 升序(右臂降序)
+      = 画面右→左;同 z 时靠机身(+x)优先,保证结果确定。
+    - 固定位号 slot(1..bags_per_layer,1 = 该层最右端),按"袋子是怎么少掉
+      的"定锚,正常吸取过程中位号不变:
+        * L1(最高层): 右边的袋先被吸走,空位在右 → 剩 k 袋占
+          (N-k+1)..N(N = bags_per_layer)。满层时即 1..N。
+        * L2+(下层): 只在顶层被吸走的位置露出来,即从右端露出 k 袋 → 占
+          1..k。上层清空后它显示全部 N 袋,升格为新的 L1 仍是 1..N,位号
+          连续不变。
+      ⚠ 天生不满(来料就缺袋)的下层升格时会重新定锚(露出时 1..k → 升格
+          后 (N-k+1)..N): 来料缺口在哪一侧无从得知,以"之后从右往左吸"
+      为准。
+    - 每行写入: layer(层号)/slot(位号)/label("L1-9")/order(1..N 全局吸取
+      顺位: 先高层后低层,层内右→左;rows[0] 恒为下一个该吸的袋)。
+    流水线每次吸取都重新扫描,没有"已吸进度"状态: 换工位再回来,扫到什么
+    就按同一套位号接着吸。
+    """
     if not rows:
         return []
-    hs = sorted((float(r["p_base"][2]) for r in rows), reverse=True)
+    up_sign = -1.0 if arm == "armright" else 1.0
+    lat_sign = -1.0 if arm == "armright" else 1.0
+    per_layer = max(1, int(bags_per_layer or 12))
+    thr_m = float(layer_mm) / 1000.0
+
+    def _height(r):
+        return up_sign * float(r["p_base"][1])
+
+    def _lat_key(r):
+        # 右→左(左臂 p_base[2] 升序),同 z 时靠机身(+x)优先防噪声抖动
+        return (lat_sign * float(r["p_base"][2]), -float(r["p_base"][0]))
+
+    hs = sorted((_height(r) for r in rows), reverse=True)
     bounds = []
     for a, b in zip(hs, hs[1:]):
-        if a - b > layer_mm / 1000.0:
+        if a - b > thr_m:
             bounds.append((a + b) / 2.0)
 
     def layer_of(h):
-        return sum(1 for m in bounds if h < m)
+        return sum(1 for m in bounds if h < m) + 1   # 1-based: L1=最高层
 
-    mean_xy = np.mean([[r["p_base"][0], r["p_base"][1]] for r in rows],
-                      axis=0)
-    d = (mean_xy - np.asarray(flange_xy, float))[:2]
-    n = np.linalg.norm(d)
-    e_left = (np.array([-d[1], d[0]]) / n) if n > 1e-6 else np.array([0.0, 1.0])
+    groups: dict[int, list] = {}
     for r in rows:
-        r["layer"] = layer_of(float(r["p_base"][2]))
-        xy = np.array([r["p_base"][0], r["p_base"][1]])
-        r["_proj"] = float(xy @ e_left)
-    out = sorted(rows, key=lambda r: (r["layer"], -r["_proj"]))
-    for k, r in enumerate(out, 1):
-        r["order"] = k
+        lv = layer_of(_height(r))
+        r["layer"] = lv
+        groups.setdefault(lv, []).append(r)
+
+    out = []
+    for lv in sorted(groups):
+        grp = sorted(groups[lv], key=_lat_key)
+        k = len(grp)
+        # 顶层缺口在右(已吸走);下层仅右端露出(左端被上层遮挡)
+        offset = max(0, per_layer - k) if lv == 1 else 0
+        for j, r in enumerate(grp, 1):
+            r["slot"] = offset + j
+            r["label"] = f"L{lv}-{r['slot']}"
+            out.append(r)
+
+    for idx, r in enumerate(out, 1):
+        r["order"] = idx
     return out
 
 
@@ -268,22 +363,25 @@ def scan_once(robot: TianlianRobot, provider: DepthProvider, cfg: dict,
         say(f"拒收 #{rj['index']}({rj['cls']}): {rj['reason']}")
     if not rows:
         raise DepthError("无可吸目标(检测为空或深度全部无效)")
-    rows = order_bags(rows, ep["position"][:2], layer_mm=cfg["layer_mm"])
-    # 用最终编号(#order L层)重画标注图::7100 原图上的序号是检测器枚举
-    # 顺序,与高度分层编号是两套号(实测 2 袋时图上 #1 画在低袋、表格 #1
-    # 是高袋,按图点表就"吸错袋")。图/表/任务必须同一套号。
+    rows = order_bags(rows, ep["position"][:2], layer_mm=cfg["layer_mm"],
+                      bags_per_layer=cfg.get("bags_per_layer", 12),
+                      arm=self_arm(cfg))
+    # 用固定位置标号(L层-位)重画标注图;下一吸取目标(order==1)黄青色高亮
     img = pair["color"].copy()
     for r in rows:
         box = (dets[r["index"] - 1].get("box") or [0, 0, 0, 0])
         x1, y1 = int(box[0]), int(box[1])
         x2, y2 = int(box[2]), int(box[3])
-        label = f"#{r['order']} L{r['layer']}"
-        cv2.rectangle(img, (x1, y1), (x2, y2), (0, 255, 0), 2)
+        is_next = (r.get("order") == 1)
+        color = (0, 220, 255) if is_next else (0, 255, 0)
+        thick = 3 if is_next else 2
+        label = r.get("label") or f"L{r['layer']}-{r.get('slot', r['order'])}"
+        cv2.rectangle(img, (x1, y1), (x2, y2), color, thick)
         ty = max(y1 - 6, 12)
         cv2.putText(img, label, (x1, ty), cv2.FONT_HERSHEY_SIMPLEX,
                     0.6, (0, 0, 0), 3)
         cv2.putText(img, label, (x1, ty), cv2.FONT_HERSHEY_SIMPLEX,
-                    0.6, (0, 255, 0), 1)
+                    0.6, color, 1)
     ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 85])
     image_b64 = base64.b64encode(buf).decode() if ok else None
     pick_store.save_last_scan({
@@ -351,8 +449,7 @@ def precheck_rows(robot: TianlianRobot, cfg: dict, rows: list,
     q_seed, pos_seed, quat_seed = seed
     ok_n = 0
     for r in rows:
-        per = (cfg.get("per_bag_residual_mm") or {}).get(str(r.get("order")))
-        res_all = res + (np.array(per, float) / 1000.0 if per else np.zeros(3))
+        res_all = res + per_bag_residual(cfg, r)
         aim = [float(r["p_base"][0]) + res_all[0],
                float(r["p_base"][1]) + res_all[1],
                float(r["p_base"][2]) + hover + res_all[2]]
@@ -374,6 +471,58 @@ def precheck_rows(robot: TianlianRobot, cfg: dict, rows: list,
     return rows
 
 
+def same_pose(now, pos, rpy, tol_m=0.0015, rpy_tol_deg=1.0) -> bool:
+    """当前位姿是否已在目标容差内。原路返回(吸取页 PickJob 与流水线
+    flow.ArmLoop._pick_retreat 共用本函数)靠它判断"这段已走过"。
+    默认容差很紧(1.5mm/1°): 若放到段后验证的 8mm,5mm 的下压段会被当成
+    已到位而跳过,返回线就偏离了来路。姿态差按 ±180 归一(欧拉角环绕)。"""
+    p = now["position"]
+    if math.hypot(p[0] - pos[0], p[1] - pos[1]) > tol_m:
+        return False
+    if abs(p[2] - pos[2]) > tol_m:
+        return False
+    cur_rpy = quat_to_rpy_deg(now["orientation"])
+    for a, b in zip(cur_rpy, rpy):
+        d = (a - b + 180.0) % 360.0 - 180.0
+        if abs(d) > rpy_tol_deg:
+            return False
+    return True
+
+
+LIFT_MAX_MM = 150.0        # 吸完上抬距离上限(配置钳位与使用处都按它截)
+
+
+def lift_target(now, lift_mm):
+    """吸完上抬的目标位姿: 从**当前位**沿吸嘴轴反方向(工具 Z−,即下压的
+    反方向)竖直抬起 lift_mm,姿态不变。返回 (pos, rpy)。
+    与"下压"严格互为相反: 下压 = R @ [0,0,+press],上抬 = R @ [0,0,−lift]。
+    流水线 flow.ArmLoop.scan_and_pick 与吸取页共用。"""
+    lift_mm = max(0.0, min(float(lift_mm), LIFT_MAX_MM))
+    rpy = quat_to_rpy_deg(now["orientation"])
+    t = rpy_deg_to_R(*rpy) @ np.array([0.0, 0.0, 1.0])       # 工具 Z+(吸嘴朝向)
+    pos = [float(now["position"][i]) - lift_mm / 1000.0 * float(t[i])
+           for i in range(3)]
+    return pos, rpy
+
+
+def lift_replaces_bag_level(path, lift_pos, lift_rpy, pressed):
+    """上抬后改写来路 path: 末尾"袋面高度"的档位(下探终点;若下压过再加
+    下压点)换成抬起点 —— 回程从抬起点直接去更高的下一档/下探前位姿,
+    不再回降到袋面(否则等于白抬)。抬起后的回程线 = 来路只在靠袋一端
+    被抬高(最多 上抬−下压),横向位置与来路一致。
+
+    来路末尾若已带着上抬段本身(吸取页 PickJob._run_seg 会自动记录走过的
+    段;流水线是显式记录、不带),先摘掉 —— 上抬段不算下探来路的档位,
+    不摘的话档数对不上、回程会多一段并降回袋面。"""
+    n = 2 if pressed else 1
+    keep = list(path)
+    while keep and all(abs(float(a) - float(b)) < 1e-3
+                       for a, b in zip(keep[-1][0], lift_pos)):
+        keep.pop()
+    path[:] = list(keep[:len(keep) - n] if len(keep) >= n else []) + [
+        (list(lift_pos), list(lift_rpy))]
+
+
 # ===========================================================================
 # 吸取任务
 # ===========================================================================
@@ -383,7 +532,7 @@ class PickJob:
     def __init__(self, robot: TianlianRobot, provider: DepthProvider,
                  cfg: dict, *, bag_index=None, dry_run=False,
                  use_last_scan=False, press_mm=None, hold_s=None,
-                 return_only=False):
+                 return_only=False, on_intervention=None):
         self.robot = robot
         self.provider = provider
         self.cfg = cfg
@@ -394,12 +543,14 @@ class PickJob:
         self.return_only = bool(return_only)
         self.press_mm = press_mm
         self.hold_s = hold_s
+        self.on_intervention = on_intervention
         self.abort_event = threading.Event()
         self.phase = "init"
         self.pct = 0
         self.log: deque = deque(maxlen=300)
         self.error: str | None = None
         self.result: dict | None = None
+        self.intervention: dict | None = None
         self.started_at = time.time()
         self._done = False
         self._T_ee_cam = pick_store.load_handeye_T()
@@ -554,10 +705,12 @@ class PickJob:
         即"袋位 → 扫描位"一段直线,corridor 即升降/平移逐段反向。
 
         不做任何"更优"的替代路径(竖直抬起/等高平移/几何自检抄近道):
-        唯一已知可走的路就是刚走下来的那条。2026-11-30 整箱实测布局是
-        竖直摞、袋面朝手臂、两列交错(近列比远列靠前 ~95mm),原地竖直
-        抬升会直接穿过上方近列袋;扫描位 z 也低于袋堆顶,"越顶"无从谈起。
-        规划失败即停并报错 —— 没有可安全降级的备选路径。"""
+        唯一已知可走的路就是刚走下来的那条(用户 2026-12-04 确认: 直接
+        吸取 + 原路返回是安全的,换别的走法反而可能出问题)。
+        规划失败即停并报错 —— 没有可安全降级的备选路径。
+        流水线侧同款走法: flow.ArmLoop._pick_retreat(相位 pick_retreat)。
+        吸完上抬过(lift_mm>0)时来路的袋面档位已换成抬起点
+        (lift_replaces_bag_level): 回程从抬起点直接去下一档,不回降袋面。"""
         path = list(reversed(self._path))
         n_all = len(path) + 1
         done = 0
@@ -567,29 +720,17 @@ class PickJob:
                 continue               # 已在该目标(通常是刚走完的最后一段)
             done += 1
             self._run_seg(f"return-{done}", pos, rpy,
-                          93 + int(3 * i / n_all))
+                          94 + int(3 * i / n_all))
         now = self._end_pose()
         if not self._same_pose(now, start_pos, start_rpy):
             done += 1
             self._run_seg(f"return-{done}", list(start_pos), list(start_rpy),
-                          96)
+                          97)
         self._say(f"原路返回完成: {done} 段(下探 {len(path)} 段的逆序)")
 
     def _same_pose(self, now, pos, rpy, tol_m=0.0015, rpy_tol_deg=1.0) -> bool:
-        """当前位姿是否已在目标容差内。默认容差很紧(1.5mm/1°): 原路
-        返回靠它判断"这段已走过",容差若放到段后验证的 8mm,5mm 的下压段
-        会被当成已到位而跳过,返回线就偏离了来路。"""
-        p = now["position"]
-        if math.hypot(p[0] - pos[0], p[1] - pos[1]) > tol_m:
-            return False
-        if abs(p[2] - pos[2]) > tol_m:
-            return False
-        cur_rpy = quat_to_rpy_deg(now["orientation"])
-        for a, b in zip(cur_rpy, rpy):
-            d = (a - b + 180.0) % 360.0 - 180.0
-            if abs(d) > rpy_tol_deg:
-                return False
-        return True
+        """见模块级 same_pose(与流水线 _pick_retreat 共用一份实现)。"""
+        return same_pose(now, pos, rpy, tol_m, rpy_tol_deg)
 
     def _settle_to_scan(self, end_pos, end_rpy):
         """返回终点 ≈ 扫描位时,把关节位形收拢到示教位形: 逆解枝一致时
@@ -623,12 +764,30 @@ class PickJob:
         self._sleep(cfg["settle_s"])
 
     # ------------------------------------------------------------- 主流程
+    def _emit_intervention(self, row: dict, aim, reason: str) -> dict | None:
+        """实跑不可达时发出需要人工干预信号(干跑只预览不触发全局告警)。"""
+        if self.dry_run:
+            return None
+        cb = getattr(self, "on_intervention", None) or intervention.HUB.emit
+        sig = cb(code="bag_unreachable", source="pick", arm=self.arm,
+                 bag=row, aim_m=aim, reason=reason)
+        self.intervention = sig
+        self._say(f"🚨 已发出人工干预信号 #{sig.get('id', '?')}: "
+                  f"{sig.get('message', reason)}")
+        return sig
+
     def run(self):
         try:
             self._run_inner()
         except _Abort:
             self.phase = "aborted"
             self._say("⛔ 已在段边界停止(软停),臂停在当前位")
+        except PickUnreachableError as e:
+            self.phase = "failed"
+            self.error = str(e)
+            if e.signal is not None:
+                self.intervention = e.signal
+            self._say(f"🚨 {e}")
         except (RobotError, DepthError, ValueError, FileNotFoundError) as e:
             self.phase = "failed"
             self.error = str(e)
@@ -732,7 +891,7 @@ class PickJob:
                     "hover", 35)
                 self._sleep(cfg["settle_s"])
         for r in rows[:12]:
-            self._say(f"#{r['order']} L{r['layer']} {r['cls']} "
+            self._say(f"{_bag_tag(r)} {r['cls']} "
                       f"conf={r['conf']:.2f} z={r['z_mm']:.0f}mm "
                       f"p=[{r['p_base'][0]:.3f},{r['p_base'][1]:.3f},"
                       f"{r['p_base'][2]:.3f}]m")
@@ -744,16 +903,15 @@ class PickJob:
         if row is None:
             raise ValueError(f"找不到 #{self.bag_index}(共 {len(rows)} 袋)")
         if row.get("reachable") is False:
-            self._say(f"⚠ #{row['order']} 扫描后预检不可达: "
+            self._say(f"⚠ {_bag_tag(row)} 扫描后预检不可达: "
                       f"{row.get('precheck_note', '')}(仍会尝试规划,"
-                      "失败即原地停)")
-        per = (cfg.get("per_bag_residual_mm") or {}).get(str(row["order"]))
-        res_all = res + (np.array(per, float) / 1000.0 if per
-                         else np.zeros(3))
+                      "失败即原地停并告警)")
+        res_all = res + per_bag_residual(cfg, row)
         aim_xy = np.array(row["p_base"][:2]) + res_all[:2]
         aim_z = row["p_base"][2] + hover + res_all[2]
-        self._say(f"目标 #{row['order']}(层{row['layer']}) "
-                  f"aim=[{aim_xy[0]:.3f},{aim_xy[1]:.3f},{aim_z:.3f}]m "
+        aim = [float(aim_xy[0]), float(aim_xy[1]), float(aim_z)]
+        self._say(f"目标 {_bag_tag(row)} "
+                  f"aim=[{aim[0]:.3f},{aim[1]:.3f},{aim[2]:.3f}]m "
                   f"残差={np.round(res_all * 1000, 1).tolist()}mm")
 
         # ---- ⑤ 护栏 ----
@@ -761,22 +919,24 @@ class PickJob:
         cur = self._end_pose()
         horiz = float(np.linalg.norm(aim_xy - np.array(cur["position"][:2])))
         if horiz > cfg["max_horiz_m"]:
-            raise ValueError(f"水平行程 {horiz * 1000:.0f}mm 超上限 "
-                             f"{cfg['max_horiz_m'] * 1000:.0f}mm")
+            why = (f"水平行程 {horiz * 1000:.0f}mm 超上限 "
+                   f"{cfg['max_horiz_m'] * 1000:.0f}mm")
+            sig = self._emit_intervention(row, aim, why)
+            raise PickUnreachableError(row, aim=aim, reason=why, signal=sig)
         if align:
             dz = abs(aim_z - float(align["z_ref_m"]))
             if dz > cfg["max_dz_m"]:
-                raise ValueError(f"深度基准差 {dz * 1000:.0f}mm 超上限 "
-                                 f"{cfg['max_dz_m'] * 1000:.0f}mm"
-                                 f"(台面高度变了?重新校正)")
+                why = (f"深度基准差 {dz * 1000:.0f}mm 超上限 "
+                       f"{cfg['max_dz_m'] * 1000:.0f}mm(台面高度变了?重新校正)")
+                sig = self._emit_intervention(row, aim, why)
+                raise PickUnreachableError(row, aim=aim, reason=why, signal=sig)
         top_z = max(r["p_base"][2] for r in rows)
         cruise_z = max(top_z + cfg["cruise_clearance_mm"] / 1000.0,
                        cur["position"][2])
-        self._say(f"越顶走廊 z={cruise_z:.3f}m(最高面 {top_z:.3f}m+"
-                  f"{cfg['cruise_clearance_mm']:.0f}mm)|水平行程 "
+        self._say(f"路径模式={cfg.get('motion_mode')}|水平行程 "
                   f"{horiz * 1000:.0f}mm|{'干跑' if self.dry_run else '实跑'}")
 
-        # ---- ⑥ 分段运动(升 → 转 → 平移 → 降) ----
+        # ---- ⑥ 运动 ----
         align_rpy = list(align["rpy_deg"]) if align else None
         self._path = []          # 从这里起记录实跑走过的段(供原路返回)
 
@@ -804,20 +964,20 @@ class PickJob:
                           tgt_rpy, 80)
 
         if cfg.get("motion_mode") == "direct":
-            # 一段直达:扫描位→袋心 aim 单段直线,姿态同步转到示教对准
-            # 姿态。注意直线贴两端点高度横穿(≈袋顶),途中他袋/货架
-            # 避障由扫描位摆放 + max_horiz 行程护栏保证。
+            # 一段直达: 扫描位→袋心 aim 单段直线,姿态同步转到示教对准姿态。
+            # 2026-12-04: 规划不可达时禁止退回分段走廊(整箱布局下走廊横掠
+            # 有碰撞风险),发出人工干预信号并原地停。
             dist = math.hypot(math.hypot(aim_xy[0] - cur["position"][0],
                                          aim_xy[1] - cur["position"][1]),
                               aim_z - cur["position"][2])
-            self._say(f"direct: 扫描位→aim 一段直线 {dist * 1000:.0f}mm"
-                      "(贴袋顶高度横穿,注意途中避障)")
+            self._say(f"direct: 当前位→aim 一段直线 {dist * 1000:.0f}mm"
+                      "(不可达则停并告警,不退回分段走廊)")
             try:
-                self._run_seg("direct", [aim_xy[0], aim_xy[1], aim_z],
-                              tgt_rpy, 80)
+                self._run_seg("direct", aim, tgt_rpy, 80)
             except _PlanFail as e:
-                self._say(f"直达规划不可达({e});退回分段走廊")
-                _corridor()
+                sig = self._emit_intervention(row, aim, str(e))
+                raise PickUnreachableError(
+                    row, aim=aim, reason=str(e), signal=sig) from e
         else:
             _corridor()
 
@@ -854,6 +1014,21 @@ class PickJob:
             self._say(f"到位保持 {hold_s}s —— 需要真空请现在接")
             self._sleep(hold_s)
 
+        # ---- ⑧+ 吸完上抬(可选, lift_mm>0): 下压的反方向(2026-12-04) ----
+        # 沿工具 Z−(吸嘴轴向上)从当前位抬起 lift_mm,姿态不变。抬起后袋面高度
+        # 的来路档位作废(lift_replaces_bag_level),回程从抬起点出发、不回降袋面。
+        lift_mm = max(0.0, min(float(cfg.get("lift_mm") or 0.0), LIFT_MAX_MM))
+        if lift_mm > 0:
+            if self.dry_run:
+                # 干跑时臂没下探,"从当前位抬"没有意义,只报参数(同下压)
+                self._say(f"lift_off(干跑): 吸完沿工具Z−(下压反方向)上抬 "
+                          f"{lift_mm:.1f}mm(实跑时从袋位抬)")
+            else:
+                lp, lr = lift_target(self._end_pose(), lift_mm)
+                self._run_seg("lift_off", lp, lr, 93)
+                lift_replaces_bag_level(self._path, lp, lr,
+                                        pressed=press_mm > 0)
+
         # ---- ⑧+ 安全返回(吸完沿下探来路原路笛卡尔退回扫描位) ----
         returned = False
         if self.dry_run:
@@ -868,8 +1043,9 @@ class PickJob:
         self._set_phase("done", 100)
         final = self._end_pose()["position"]
         self.result = {
-            "bag": {k: row[k] for k in ("order", "layer", "cls", "conf",
-                                        "z_mm", "p_base") if k in row},
+            "bag": {k: row[k] for k in ("order", "layer", "slot", "label",
+                                        "cls", "conf", "z_mm", "p_base")
+                    if k in row},
             "aim_m": [round(float(v), 4) for v in
                       (aim_xy[0], aim_xy[1], aim_z)],
             "final_pos_m": [round(float(v), 4) for v in final],
@@ -878,7 +1054,7 @@ class PickJob:
             "duration_s": round(time.time() - self.started_at, 1),
         }
         self._say(f"✓ 完成({'干跑' if self.dry_run else '到位'},目标 "
-                  f"#{row['order']},总耗时 {self.result['duration_s']}s)")
+                  f"{_bag_tag(row)},总耗时 {self.result['duration_s']}s)")
 
     # ------------------------------------------------------------- 状态
     def status(self) -> dict:
@@ -887,6 +1063,7 @@ class PickJob:
             "phase": self.phase, "pct": self.pct,
             "log": list(self.log)[-60:],
             "error": self.error, "result": self.result,
+            "intervention": getattr(self, "intervention", None),
         }
 
 

@@ -55,6 +55,12 @@ const API = {
   pkStatus:      () => fetch('/api/pick/status').then(r => r.json()),
   pkStop:        () => post('/api/pick/stop', {}),
   pkReturn:      () => post('/api/pick/return', {}),
+  ivGet:         () => fetch('/api/intervention').then(r => r.json()),
+  ivAck:         (b) => post('/api/intervention/ack', b || {}),
+  ivTest:        () => post('/api/intervention/test', {}),
+  ivHookSet:     (url) => post('/api/intervention/webhook', { webhook_url: url }),
+  // 流水线因某袋不可达挂起时,人工确认继续(跳过这袋吸下一袋)
+  flManualResume: (b) => post('/api/flow/manual_check/resume', b || {}),
   flConfigGet:   () => fetch('/api/flow/config').then(r => r.json()),
   flConfigSet:   (b) => post('/api/flow/config', b),
   flCutterStatus: () => fetch('/api/flow/cutter/status').then(r => {
@@ -1189,7 +1195,10 @@ async function pkRefreshCfg() {
     document.getElementById('pkMotion').value = c.motion_mode || 'corridor';
     document.getElementById('pkReturn').value = c.return_mode || 'safe';
     document.getElementById('pkPrecheck').checked = c.precheck_after_scan !== false;
+    document.getElementById('pkPerLayer').value = c.bags_per_layer ?? 12;
+    document.getElementById('pkLayerMm').value = c.layer_mm ?? 25;
     document.getElementById('pkPress').value = c.press_mm ?? 0;
+    document.getElementById('pkLift').value = c.lift_mm ?? 0;
     document.getElementById('pkHold').value = c.hold_s ?? 2;
     document.getElementById('pkVacuum').value = (c.vacuum || {}).mode || 'manual';
     pkBadge('pkScanBadge', !!c.scan_pose,
@@ -1213,7 +1222,10 @@ document.getElementById('pkSaveCfg').addEventListener('click', async () => {
     motion_mode: document.getElementById('pkMotion').value,
     return_mode: document.getElementById('pkReturn').value,
     precheck_after_scan: document.getElementById('pkPrecheck').checked,
+    bags_per_layer: +document.getElementById('pkPerLayer').value,
+    layer_mm: +document.getElementById('pkLayerMm').value,
     press_mm: +document.getElementById('pkPress').value,
+    lift_mm: +document.getElementById('pkLift').value,
     hold_s: +document.getElementById('pkHold').value,
     vacuum: { mode: document.getElementById('pkVacuum').value },
   };
@@ -1302,8 +1314,13 @@ function pkRenderRows(rows) {
     const bad = row.reachable === false;
     const state = row.reachable === true ? '✓'
       : (bad ? `<span style="color:#e05a4a" title="${row.precheck_note || ''}">⚠ 预检不可达</span>` : '—');
+    // 整箱标号: L层-位(位号按满层位置固定,右端=1);顺位 1 = 下一个该吸的袋
+    const label = row.label || (`L${row.layer}-${row.slot ?? row.order}`);
+    const next = row.order === 1;
+    if (next) tr.className = 'pk-next';
     tr.innerHTML =
-      `<td>#${row.order}</td><td>L${row.layer}</td><td>${row.cls}</td>` +
+      `<td>${row.order}${next ? ' ▶' : ''}</td><td>L${row.layer}</td>` +
+      `<td>${row.slot ?? '-'}</td><td><b>${label}</b></td><td>${row.cls}</td>` +
       `<td>${(row.conf ?? 0).toFixed(2)}</td><td>${row.z_mm ?? '-'}</td>` +
       `<td>(${mm[0]}, ${mm[1]}, ${mm[2]})</td>` +
       `<td class="pk-state">${state}</td>` +
@@ -1312,8 +1329,8 @@ function pkRenderRows(rows) {
       `<button class="pk-go primary" data-n="${row.order}">吸取</button></td>`;
     tr.querySelector('.pk-dry').addEventListener('click', () => pkStart(row.order, true));
     tr.querySelector('.pk-go').addEventListener('click', () => {
-      const warn = bad ? `\n⚠ 扫描后预检不可达: ${row.precheck_note || ''}(实跑会再规划一次,失败即原地停)` : '';
-      if (confirm(`实吸 #${row.order}?臂将移到袋上方并下降到位(先确认已干跑看过计划)${warn}`)) {
+      const warn = bad ? `\n⚠ 扫描后预检不可达: ${row.precheck_note || ''}(实跑会再规划一次,失败即原地停并发人工干预信号)` : '';
+      if (confirm(`实吸 ${label}(顺位 ${row.order})?\n臂将直线移到袋上方并下降到位,吸完沿来路原路返回(先确认已干跑看过计划)${warn}`)) {
         pkStart(row.order, false);
       }
     });
@@ -1399,6 +1416,112 @@ document.getElementById('pkTeachAlign').addEventListener('click', async () => {
     pkRefreshCfg();
   } catch (e) { toast('校正失败: ' + e.message, 'error'); }
 });
+
+// ===== 人工干预信号(全局横幅) =====
+// 吸取/流水线遇到不能自动处理的情况(如整箱某袋直线规划不可达,不退回分段走廊)时
+// 后端发出信号;这里 2s 轮询一次,弹出/更新横幅,点「已处理」才清除。
+// 流水线里的不可达不停线: 流水线挂起等人工(flow_hold 非空),横幅改显示
+// 「继续」—— 点了才放行: 跳过这袋、重扫后吸下一袋。挂起时不给点「已处理」
+// (那会消警但流水线还在等)。外部系统调 POST /api/flow/manual_check/resume 等效。
+// 外部系统接线: 轮询 GET /api/intervention(或 /api/health 的 intervention 字段),
+// 或在物料检测页配 webhook(触发时 POST JSON 过去)。
+let ivShownId = 0;                 // 横幅当前显示的信号 id(ack/继续时带上,防止误清/误放行更新的信号)
+let ivPollBusy = false;
+let ivHold = null;                 // 最近一次轮询到的流水线挂起(null=没在等人工)
+
+function ivSubLine(s) {
+  const b = s.bag || {};
+  const where = [];
+  if (b.layer != null) where.push(`第${b.layer}层`);
+  if (b.slot != null) where.push(`第${b.slot}位`);
+  const parts = [];
+  if (b.label) parts.push(`袋 ${b.label}` + (where.length ? `(${where.join('')})` : ''));
+  const src = { flow: '流水线', pick: '物料检测页', manual: '手动测试' }[s.source] || s.source || '-';
+  parts.push(`来源:${src}`);
+  if (s.reason) parts.push(`原因:${s.reason}`);
+  parts.push(`时间:${s.created_at || '-'} · 信号#${s.id}`);
+  return parts.join(' | ');
+}
+
+async function ivPoll() {
+  if (ivPollBusy) return;
+  ivPollBusy = true;
+  try {
+    const r = await API.ivGet();
+    const s = r.active ? r.signal : null;
+    const hold = r.flow_hold || null;        // 流水线正因这条信号挂起
+    ivHold = hold;
+    const el = document.getElementById('ivBanner');
+    if (!s && !hold) {
+      el.style.display = 'none';
+      return;
+    }
+    // 没有活跃信号却仍在挂起(信号被外部 ack 掉了): 横幅照样要出来给「继续」
+    document.getElementById('ivMsg').textContent = s
+      ? (s.message || '需要人工干预')
+      : `流水线暂停中: 袋 ${hold.label || '?'} 直线规划不可达,等人工确认`;
+    document.getElementById('ivSub').textContent = (s ? ivSubLine(s) : '')
+      + (hold ? ` | 流水线已暂停 ${hold.waited_s ?? 0}s` : '');
+    document.getElementById('ivResume').style.display = hold ? '' : 'none';
+    document.getElementById('ivAck').style.display = hold ? 'none' : '';
+    el.style.display = '';
+    if (s && s.id !== ivShownId) {
+      ivShownId = s.id;
+      toast(s.message || '需要人工干预', 'error');
+    }
+  } catch (e) {                                   // 轮询失败不打扰操作
+  } finally {
+    ivPollBusy = false;
+  }
+}
+setInterval(ivPoll, 2000);
+ivPoll();
+
+document.getElementById('ivAck').addEventListener('click', async () => {
+  try {
+    const r = await API.ivAck(ivShownId ? { signal_id: ivShownId } : {});
+    toast(r.cleared ? '已标记为处理完成' : (r.note || '当前无待处理信号'),
+          r.cleared ? 'success' : '');
+    ivShownId = 0;
+    ivPoll();
+  } catch (e) { toast('清除失败: ' + e.message, 'error'); }
+});
+
+document.getElementById('ivResume').addEventListener('click', async () => {
+  // 放行后臂会重新动: 先确认手已离开
+  if (ivHold && !confirm(`继续流水线?\n将跳过袋 ${ivHold.label || '?'}(本次运行不再吸),`
+                         + '重新扫描后按顺序吸下一袋。\n请确认手已离开工作区、箱内没有异物。')) return;
+  try {
+    const r = await API.flManualResume(ivShownId ? { signal_id: ivShownId } : {});
+    toast(r.resumed ? `已继续:跳过 ${r.label || '这袋'},重扫后吸下一袋`
+                    : (r.note || '未放行'),
+          r.resumed ? 'success' : 'error');
+    ivShownId = 0;
+    ivPoll();
+  } catch (e) { toast('继续失败: ' + e.message, 'error'); }
+});
+
+async function ivHookRefresh() {
+  try {
+    const r = await API.ivGet();
+    const inp = document.getElementById('ivWebhook');
+    if (inp && document.activeElement !== inp) inp.value = r.webhook_url || '';
+  } catch (e) { /* 配置读取失败不阻塞 */ }
+}
+document.getElementById('ivHookSave').addEventListener('click', async () => {
+  try {
+    const r = await API.ivHookSet(document.getElementById('ivWebhook').value.trim());
+    toast(r.webhook_url ? 'webhook 已保存' : 'webhook 已关闭', 'success');
+  } catch (e) { toast('保存失败: ' + e.message, 'error'); }
+});
+document.getElementById('ivHookTest').addEventListener('click', async () => {
+  try {
+    await API.ivTest();
+    toast('测试信号已发出', 'success');
+    ivPoll();
+  } catch (e) { toast('发送失败: ' + e.message, 'error'); }
+});
+ivHookRefresh();
 
 // 深度健康徽章轮询(5s; 只有会话启动后才有数据)
 setInterval(async () => {
@@ -2425,7 +2548,9 @@ const FL_PICK_STEPS = [
   ['① 物料检测', '回扫描位 → 取帧 → YOLO+深度 → 基座系定位/分层,选最高层队首'],
   ['② 移到物料上方+下降', '路径沿用『物料检测』页设置: 一键直达=一段直线(不可达自动退分段走廊)/ 分段走廊=升越顶→转姿态→水平→降'],
   ['③ 下压', '沿吸嘴轴向(工具Z+)压入 press_mm(页面设置 0 则跳过)'],
-  ['④ 吸取', '保持窗口内人工接真空(方式沿用『物料检测』页设置),吸完 A1 直接接管'],
+  ['④ 吸取', '保持窗口内人工接真空(方式沿用『物料检测』页设置)'],
+  ['⑤ 上抬', '吸着袋后沿下压的反方向(吸嘴轴向上)抬起『物料检测』页的"上抬mm"(0 则跳过);抬过之后回程从抬起点出发,不回降袋面'],
+  ['⑥ 原路退回', '吸完沿下探来路逆序退回扫描位,A1 再接管(『物料检测』页『返回』选"吸完不动"则跳过,A1 直接从袋位接管)'],
 ];
 // 流水线3(裁剪)的视觉吸取: A1 到位后才开始、不回扫描位(A1 末点就是吸取悬停位)
 // —— 夹在 A1 与 A2 之间,每轮 2 次。行格式见 flAutoBox 的 lines。
@@ -2434,19 +2559,23 @@ const FL_PICK_STEPS_CUT = [
   ['① 物料检测', '原位稳一稳后直接取帧 → YOLO+深度 → 基座系定位/分层,选最高层队首(没检到目标 = 停线)'],
   ['② 移到物料上方+下降', '路径沿用『物料检测』页设置: 一键直达=一段直线(不可达自动退分段走廊)/ 分段走廊=升越顶→转姿态→水平→降'],
   ['③ 下压', '沿吸嘴轴向(工具Z+)压入 press_mm(页面设置 0 则跳过)'],
-  ['④ 吸取', '真空方式沿用『物料检测』页设置;吸完不抬升'],
+  ['④ 吸取', '真空方式沿用『物料检测』页设置'],
+  ['⑤ 上抬', '吸着袋后沿下压的反方向(吸嘴轴向上)抬起『物料检测』页的"上抬mm"(0 则跳过);抬过之后回程从抬起点出发,不回降袋面'],
+  ['⑥ 原路退回', '吸完沿下探来路逆序退回 A1 末点(筐外的固定姿态),A2 从这里接管(『物料检测』页『返回』选"吸完不动"则不退,A2 直接从袋位接管)'],
   ['↓ 吸住后', '进入示教动作 A2'],
 ];
 // 运行徽章的 phase → 中文标签(左臂吸取子步 + 示教动作 + 等待)
 const FL_PHASE_LABEL = {
   scan: '① 物料检测', pick_hover: '② 移到物料上方', pick_descend: '③ 下降',
   pick_press: '③ 下压', pick_grab: '④ 吸取·真空窗口',
+  pick_lift: '⑤ 吸完上抬', pick_retreat: '⑥ 原路退回吸取位',
   A1_transfer: 'A1 转移', A2_place: 'A2 放中间件',
   B0_pre: 'B0 预备', B1_approach: 'B1 到中间件', B2_pick: 'B2 取料',
   B3_transfer: 'B3 转移料仓', B4_place: 'B4 放料仓', B5_extra: 'B5 附加',
   gate_align: 'PBVS对准·中间件', gate_align2: 'PBVS对准·料仓',
   pbvs_goto_obs: '启动PBVS·回观察位',
   wait_pbvs_cal: '等右臂校准完(校准期间左臂不动)',
+  wait_manual_check: '等人工确认(袋不可达·已暂停)', rescan: '人工确认后重扫',
   wait_empty: '等中间件空', wait_filled: '等中间件有料', wait_center: '等中心区空闲',
   idle: '空闲', aborted: '已软停', failed: '失败',
 };
@@ -3607,7 +3736,8 @@ async function flPoll(force) {
       ['armleft', 'flPhaseL', 'flStatL', 'flLogL'],
       ['armright', 'flPhaseR', 'flStatR', 'flLogR']]) {
       const a = (s.arms || {})[arm] || {};
-      const waiting = s.waiting_step && s.waiting_step[arm];
+      const waiting = (s.waiting_step && s.waiting_step[arm])
+        || (s.manual_check && s.manual_check.arm === arm);   // 后者: 袋不可达·挂起等人工
       const label = (FL_PHASE_LABEL[a.phase] || a.phase || '空闲')
         + (s.arm_sim ? '(臂占位)' : '');   // 裁剪机构测试在跑: 臂没动,只是占位
       flBadge(document.getElementById(ph), false,

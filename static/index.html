@@ -33,6 +33,19 @@
     </div>
   </header>
 
+  <!-- 人工干预信号横幅(全局): 吸取/流水线遇到不能自动处理的情况(如某袋直线规划不可达)时出现,
+       处理完点「已处理」清除;外部系统可轮询 GET /api/intervention -->
+  <div id="ivBanner" class="iv-banner" style="display:none">
+    <span class="iv-ico">🚨</span>
+    <div class="iv-body">
+      <div id="ivMsg" class="iv-msg">需要人工干预</div>
+      <div id="ivSub" class="iv-sub"></div>
+    </div>
+    <button id="ivResume" class="primary" style="display:none"
+            title="放行流水线: 跳过这一袋,重新扫描后按顺序吸下一袋(POST /api/flow/manual_check/resume)">▶ 继续(跳过这袋)</button>
+    <button id="ivAck" class="warn" title="确认已处理,清除信号(POST /api/intervention/ack)">✔ 已处理</button>
+  </div>
+
   <nav class="tabs">
     <button class="tab active" data-tab="status">📊 状态</button>
     <button class="tab" data-tab="cart">🧭 笛卡尔移动</button>
@@ -393,14 +406,18 @@
               <option value="corridor">分段走廊</option>
             </select>
           </label>
-          <label>返回
+          <label title="本页与双臂流水线的视觉吸取共用此开关: 吸完沿下探来路逆序退回(本页回扫描位,流水线回 A1 末点)后,示教动作再接管">
+            返回
             <select id="pkReturn">
-              <option value="safe">吸完原路返回扫描位</option>
-              <option value="none">吸完不动(旧行为)</option>
+              <option value="safe">吸完原路退回(流水线同用)</option>
+              <option value="none">吸完不动(示教动作从袋位直接接管)</option>
             </select>
           </label>
           <label title="扫描后对每袋试做一次逆解规划(不动臂),表内标出不可达的袋"><input type="checkbox" id="pkPrecheck" /> 扫描后预检</label>
+          <label title="整箱满层袋数:位号按它从右往左编(右端=1)">每层袋数 <input id="pkPerLayer" type="number" min="1" max="60" step="1" value="12" size="3" /></label>
+          <label title="分层阈值:同一层里袋的高度差要小于它,相邻层的高度差要大于它(实测同层≤8mm、层距≈45mm)">分层阈值mm <input id="pkLayerMm" type="number" min="5" max="100" step="1" value="25" size="3" /></label>
           <label>下压mm <input id="pkPress" type="number" min="0" max="10" step="1" value="0" size="3" /></label>
+          <label title="吸着袋后沿下压的反方向(吸嘴轴向上)抬起这么多毫米,再做返回;吸取页与流水线共用,0=不抬"><input id="pkLift" type="number" min="0" max="150" step="1" value="0" size="3" /> 上抬mm</label>
           <label>保持s <input id="pkHold" type="number" min="0" max="30" step="0.5" value="2" size="3" /></label>
           <label>真空
             <select id="pkVacuum">
@@ -427,9 +444,10 @@
           <button id="pkHoverClear">🗑 清除悬停位</button>
           <span class="muted" id="pkHoverInfo">已设时: 扫描→关节回放悬停位→小行程下探(料仓在工作空间边缘、扫描位直下会跳解时用)</span>
         </div>
-        <div id="pkScanInfo" class="muted" style="margin-bottom:6px;">先手动把臂移到货架全景视角,存扫描位;之后扫描会自动回到该视角。</div>
+        <div id="pkScanInfo" class="muted" style="margin-bottom:6px;">先手动把臂移到货架全景视角,存扫描位;之后扫描会自动回到该视角。
+          整箱:层号 L1=最高层;位号按满层位置从右往左编(右端=1),层没满时默认空位在右边。吸取顺序 = 先高层后低层、层内从右到左(不分排)。</div>
         <table class="pttab" id="pkBagTable" style="display:none;">
-          <thead><tr><th>#</th><th>层</th><th>正/反</th><th>conf</th><th>z(mm)</th><th>袋心基座(x,y,z mm)</th><th>状态</th><th>动作</th></tr></thead>
+          <thead><tr><th title="全局吸取顺位:1 = 下一个该吸的袋">顺位</th><th>层</th><th title="层内固定位号:满层从右往左 1..N,右端=1">位号</th><th>标号</th><th>正/反</th><th>conf</th><th title="相机深度,不是高度;层数越深越大">深度mm</th><th>袋心基座(x,y,z mm)</th><th>状态</th><th>动作</th></tr></thead>
           <tbody></tbody>
         </table>
       </div>
@@ -443,8 +461,15 @@
         </div>
         <div class="pk-progress"><div id="pkBar"></div></div>
         <pre id="pkLog" class="posebox">-</pre>
-        <p class="muted">干跑只规划不动臂;实吸前请先干跑看走廊计划。吸完默认沿下探来路原路返回扫描位(可在上方『返回』关掉)。
-        中途硬停用顶部 ⛔(断电级)。</p>
+        <p class="muted">干跑只规划不动臂;实吸前请先干跑看计划。吸完默认沿下探来路原路返回扫描位(可在上方『返回』关掉)。
+        中途硬停用顶部 ⛔(断电级)。直线规划不出(不可达)时不退回分段走廊 —— 发人工干预信号并停在当前位。
+        流水线里则不停线: 暂停等人工检查,点顶部横幅的「继续」后跳过这袋、重扫接着吸。</p>
+        <div class="row" style="margin-top:6px">
+          <span class="muted" title="外部系统接线: 轮询 GET /api/intervention(或 /api/health 的 intervention 字段);也可配 webhook,触发时 POST JSON 过去">人工干预信号</span>
+          <input id="ivWebhook" placeholder="webhook 地址(留空=不用推送)" size="34" style="flex:1; min-width:220px" />
+          <button id="ivHookSave" title="保存 webhook 地址(触发信号时 POST JSON 到该地址)">保存</button>
+          <button id="ivHookTest" title="发一条测试信号(会弹横幅),验证外部接线">🧪 测试信号</button>
+        </div>
       </div>
 
       <div class="card">

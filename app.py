@@ -60,6 +60,7 @@ from pick_flow import (PickJob, compute_align_residual, precheck_rows,
 
 import flow_runlog
 import flow_store
+import intervention
 import resume_store
 import speed_store
 import cutter_client
@@ -468,7 +469,59 @@ def health():
         "camera_active": STATE.camera.active_cams() if STATE.camera else [],
         "pose_service_alive": pose_alive,
         "ik_helper_present": IK_HELPER.is_file() and Path(SYS_PYTHON).is_file(),
+        # 人工干预信号(如整箱某袋直线规划不可达): None=无待处理信号
+        "intervention": intervention.HUB.active_signal(),
+        # 流水线正挂起等人工确认: None=没在等(外部系统据此调
+        # POST /api/flow/manual_check/resume 放行)
+        "flow_hold": _FLOW.manual_check_hold(),
     }
+
+
+# ===========================================================================
+# 人工干预信号(2026-12-04): 吸取/流水线遇到不能自动处理的情况时发出,
+# 外部系统可轮询 GET /api/intervention(或 /api/health 的 intervention 字段)、
+# 进程内 intervention.HUB.add_listener(fn)、可选 webhook 推送。
+# ===========================================================================
+class InterventionAckBody(BaseModel):
+    signal_id: Optional[int] = None   # 给了且与当前活跃信号不符 → 不清除
+    note: str = ""
+
+
+class InterventionHookBody(BaseModel):
+    webhook_url: str = ""             # 留空=关闭
+
+
+@app.get("/api/intervention")
+def intervention_get():
+    out = intervention.HUB.status()
+    # 流水线正因这条信号挂起等人工确认(横幅据此显示「继续」而不是「已处理」)
+    out["flow_hold"] = _FLOW.manual_check_hold()
+    return out
+
+
+@app.post("/api/intervention/ack")
+def intervention_ack(body: InterventionAckBody):
+    return intervention.HUB.ack(acked_by="operator", note=body.note or "",
+                                signal_id=body.signal_id)
+
+
+@app.post("/api/intervention/test")
+def intervention_test():
+    """发一条测试信号(code=test),用于验证外部接线;同样需要 ack 才消。"""
+    return intervention.HUB.emit(code="test", source="manual",
+                                 arm="armleft", bag=None,
+                                 message="【测试】人工干预信号通道验证 —— "
+                                         "点『已处理』清除")
+
+
+@app.post("/api/intervention/webhook")
+def intervention_webhook(body: InterventionHookBody):
+    """配置 webhook(触发信号时 POST JSON 到该地址);留空关闭。"""
+    try:
+        url = intervention.HUB.set_webhook(body.webhook_url or "")
+    except (ValueError, OSError) as e:
+        raise _err(str(e), 400)
+    return {"ok": True, "webhook_url": url}
 
 
 # ===========================================================================
@@ -2907,7 +2960,12 @@ def pick_teach_align(body: PickAlignBody):
     except ValueError as e:
         raise _err(str(e), 400)
     if body.per_bag_only:
-        cfg.setdefault("per_bag_residual_mm", {})[str(body.bag_order)] = \
+        # 分袋残差按固定位置标号(L层-位)存: 顺位号会随吸走右边的袋而变
+        last = pick_store.load_last_scan() or {}
+        tgt = next((r for r in (last.get("rows") or [])
+                    if r.get("order") == body.bag_order), {})
+        key = str(tgt.get("label") or body.bag_order)
+        cfg.setdefault("per_bag_residual_mm", {})[key] = \
             info["residual_mm"]
     else:
         cfg["residual_mm"] = info["residual_mm"]
@@ -2972,6 +3030,9 @@ def pick_start(body: PickStartBody):
                           press_mm=body.press_mm, hold_s=body.hold_s)
         except FileNotFoundError as e:              # 手眼文件缺失,构造即验
             raise _err(str(e), 500)
+        # 操作者重新发起吸取 = 已对上一条干预信号做过处理;仍不处理的袋
+        # 会再次触发新信号,不会丢告警
+        intervention.HUB.ack(acked_by="pick_start", note="新一次吸取任务启动")
         _PICK_JOB = job
         threading.Thread(target=job.run, daemon=True,
                          name="pick-job").start()
@@ -3621,6 +3682,20 @@ async def flow_stop():
 @app.post("/api/flow/step/confirm")
 def flow_step_confirm():
     return _FLOW.confirm_step()
+
+
+class FlowManualResumeBody(BaseModel):
+    signal_id: Optional[int] = None   # 给了且与当前挂起的信号不符 → 不放行
+    note: str = ""
+
+
+@app.post("/api/flow/manual_check/resume")
+def flow_manual_check_resume(body: Optional[FlowManualResumeBody] = None):
+    """人工确认继续(接口留给人工检测环节/外部调度调用): 流水线因某袋直线
+    规划不出而挂起时,放行并跳过这袋 —— 臂线程重扫后按顺序吸下一袋,
+    轮次不丢。没在挂起时是空操作。body 可省略或 {}。"""
+    body = body or FlowManualResumeBody()
+    return _FLOW.resume_manual_check(body.signal_id, note=body.note or "")
 
 
 @app.get("/api/flow/status")

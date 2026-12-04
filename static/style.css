@@ -379,3 +379,19 @@ table.tu-route input[type="checkbox"] { accent-color: #2b5fb3; }
 #tuLogs div { font-size: 12px; margin: 2px 0; }
 #tuLogs a { color: #9fc1e8; }
 @media (max-width: 1000px) { .tu-body { grid-template-columns: 1fr; } .tu-pose-grid { grid-template-columns: 1fr; } }
+
+/* ===== 人工干预信号横幅(全局,顶栏下方) ===== */
+.iv-banner {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  padding: 8px 16px; background: #3a1414; border-bottom: 2px solid #d83a3a;
+  color: #ffd0d0; position: sticky; top: 0; z-index: 70;
+}
+.iv-ico { font-size: 20px; }
+.iv-body { flex: 1; min-width: 260px; }
+.iv-msg { color: #ff9c9c; font-weight: 600; }
+.iv-sub { color: #c99a9a; font-size: 12px; margin-top: 2px; }
+.iv-banner button { flex: none; }
+/* 整箱吸取表: 下一个该吸的袋(顺位 1) */
+table.pttab tbody tr.pk-next { background: #1d3a25; }
+table.pttab tbody tr.pk-next:hover { background: #234a2e; }
+table.pttab tbody tr.pk-next td:first-child { color: #6dd49a; }

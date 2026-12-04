@@ -119,6 +119,7 @@ import numpy as np
 
 import flow_runlog
 import flow_store
+import intervention
 import pick_store
 import speed_store
 from cutter_client import CutterAborted, CutterError, CutterFlow
@@ -126,8 +127,10 @@ from cartesian import (cartesian_delta_move, plan_cartesian_path,
                        _R_to_quat as R_to_quat)
 from depth_provider import DepthError, DepthSession, ensure_ros_env
 from flow_align import MarkerFinder, measure_marker_base
-from pick_flow import (quat_to_R, quat_to_rpy_deg, R_to_rpy_deg,
-                       rpy_deg_to_R, scan_once, T_from)
+from pick_flow import (PickUnreachableError, lift_replaces_bag_level,
+                       lift_target, per_bag_residual,
+                       quat_to_R, quat_to_rpy_deg, R_to_rpy_deg,
+                       rpy_deg_to_R, same_pose, scan_once, T_from)
 from robot_client import RobotError, TianlianRobot
 
 
@@ -914,9 +917,10 @@ class ArmLoop:
             if attempt:
                 self.say(f"{name}: 未到位,重规划补走")
             cur = self.end_pose()
+            q_cur = self.q_deg()
             try:
                 out = plan_cartesian_path(
-                    self.arm, self.q_deg(), op="target",
+                    self.arm, q_cur, op="target",
                     target_pos_m=[float(v) for v in pos_m],
                     target_rpy_deg=[float(v) for v in rpy_deg],
                     cur_pos_m=cur["position"], cur_quat=cur["orientation"])
@@ -931,10 +935,13 @@ class ArmLoop:
                     self.say(f"{name}: IK 规划失败({exc})—— 降级轴平移")
                     self._axis_fallback_move(pos_m, name, xy_t, z_t, spd, m0)
                     return
+                exc.plan_failed = True
                 raise
             traj = out.get("waypoints_deg") or []
             if not traj:
-                raise RobotError(f"{name}: 逆解未返回轨迹")
+                err = RobotError(f"{name}: 逆解未返回轨迹")
+                err.plan_failed = True
+                raise err
             self.robot.move_robotarm_traj(self.arm, traj, 1,
                                           mv["move_timeout_s"], spd)
             now = self.end_pose()["position"]
@@ -1563,37 +1570,169 @@ class ArmLoop:
             return
         self.scan_and_pick(from_current=from_current)
 
-    def scan_and_pick(self, from_current: bool = False):
-        """物料检测 + 吸取 —— 与『物料检测』页一步到位同款行为:
-        ①回放扫描位→YOLO+深度定位 ②③按 pick 配置 motion_mode 二选一:
-        direct=一键直达(扫描位→aim 一段直线,不可达退分段走廊)/
-        corridor=升越顶→(差>2°)转对准姿态→水平平移→下降(不可达退层内)
-        ④下压(沿工具系 Z+/吸嘴轴向) ⑤真空/保持沿用 pick 配置,
-        吸完即止(不抬升,A1 回放直接接管)。
-        每个子步独立 phase(scan/pick_hover/…/pick_grab):
-        运行徽章、单步确认与 phase_times 都按子步呈现,不再笼统一个"pick"。
-        from_current=True(流水线3 裁剪方案): A1 吸取位到位后调用 ——
-        不回放扫描位/悬停位,稳一稳直接从当前位姿(A1 末点)取帧检测,
-        A1 末点本身就是吸取悬停几何,后续对准/下压照常。"""
-        pcfg = pick_store.load_config()
-        if not from_current and not pcfg.get("scan_pose"):
-            raise ValueError("左臂扫描位未示教 —— 请在『物料检测』页"
-                             "『存当前为扫描位』")
-        # ① 物料检测: 回扫描位 → 取帧 → YOLO → 深度 → 基座系点位 → 分层排序
-        self.set_phase("scan")
-        if from_current:
+    def _scan_for_pick(self, pcfg: dict, from_current: bool,
+                       rescan: bool = False) -> list:
+        """① 物料检测: (回扫描位 →) 取帧 → YOLO+深度 → 基座系点位 → 分层排序。
+        rescan=True: 人工确认继续后的重扫 —— 臂没动过,但现场可能被动过
+        (袋被拿走/挪位),所以不沿用挂起前那份扫描结果。"""
+        self.set_phase("rescan" if rescan else "scan")
+        if rescan:
+            self.say("① 重扫: 人工确认后现场可能被动过,重新取帧检测")
+        elif from_current:
             self.say("① 物料检测: 从当前位(A1 吸取位)取帧 → YOLO+深度"
                      " → 基座系定位")
             time.sleep(pcfg.get("settle_s", 0.5))   # A1 到位后稳一稳再取帧
         else:
             self.say("① 物料检测: 回扫描位 → 取帧 → YOLO+深度 → 基座系定位")
-        out = scan_once(self.robot, self.runner.pick_adapter, pcfg,
-                        replay=not from_current, say=self.say)
-        rows = out["rows"]
+        try:
+            out = scan_once(self.robot, self.runner.pick_adapter, pcfg,
+                            replay=not from_current, say=self.say)
+        except DepthError as e:
+            if rescan:
+                raise ValueError(f"人工确认后重扫: {e}(袋已被拿走/箱已空?)") from e
+            raise
+        return out["rows"]
+
+    def _manual_check_skip(self, row: dict, aim, why: str) -> None:
+        """这一袋直线规划不出(或超水平行程护栏): 臂不动 → 发人工干预信号
+        并把流水线**挂起**(不算失败、轮次不丢),等人工在横幅点「继续」
+        (软停/急停/终止则在挂起里抛 _Abort)→ 把它记入本次运行已跳过。
+        绝不自动退回分段走廊: 整箱俯视布局下走廊的"降"段其实是贴着袋面的
+        横向平移,会掠过整排袋/箱壁。"""
+        self.runner.hold_for_manual_check(self, row, aim, why)
+        d = self.runner.defer_pick(row, why)
+        self.say(f"▶ 人工确认继续: {d.get('label')} 本次运行不再吸,"
+                 "重扫后按顺序吸下一袋")
+        self.runner.runlog.event("manual_resume", self.arm,
+                                 label=d.get("label"), reason=str(why))
+
+    def _pick_candidate(self, pcfg: dict, row: dict, rows: list):
+        """对一个候选袋: 算 aim → 护栏 → 直线到位。臂只在规划成功后才动。
+        成功返回 {aim_xy, aim_z, tgt_rpy}(下压段用);规划不出 → 走
+        _manual_check_skip 后返回 None(调用方重扫再选下一袋)。"""
+        bag_label = row.get("label") or f"L{row.get('layer')}-#{row.get('slot', row.get('order'))}"
+        self.say(f"吸取目标 {bag_label}(顺位#{row['order']}) "
+                 f"{row['cls']} z={row['z_mm']:.0f}mm")
+        self.runner.runlog.event(
+            "scan", self.arm, rows=len(rows), target_order=row["order"],
+            layer=row["layer"], slot=row.get("slot"), label=bag_label,
+            cls=row["cls"],
+            z_mm=round(float(row["z_mm"]), 1),
+            p_base_mm=[round(float(v) * 1000.0, 1) for v in row["p_base"]])
+        res = (np.array(pcfg.get("residual_mm", [0, 0, 0]), float) / 1000.0
+               + per_bag_residual(pcfg, row))
+        aim_xy = np.array(row["p_base"][:2]) + res[:2]
+        aim_z = row["p_base"][2] + pcfg["hover_mm"] / 1000.0 + res[2]
+        aim = [float(aim_xy[0]), float(aim_xy[1]), float(aim_z)]
+        cur = self.end_pose()
+        horiz = float(np.linalg.norm(aim_xy - np.array(cur["position"][:2])))
+        if horiz > pcfg["max_horiz_m"]:
+            # 这一袋超出允许行程: 同"不可达"处理(挂起 → 人工确认 → 跳过)
+            self._manual_check_skip(
+                row, aim, f"水平行程 {horiz * 1000:.0f}mm 超上限"
+                          f" {pcfg['max_horiz_m'] * 1000:.0f}mm")
+            return None
+        align = pcfg.get("align")
+        if align:                                    # 深度护栏(台面高度)
+            dz = abs(aim_z - float(align["z_ref_m"]))
+            if dz > pcfg["max_dz_m"]:
+                # 基准整体不对(台面/标定变了): 不是某一袋的问题,停线
+                why = (f"深度基准差 {dz * 1000:.0f}mm 超上限 "
+                       f"{pcfg['max_dz_m'] * 1000:.0f}mm"
+                       "(台面高度变了?重新校正)")
+                sig = self.runner.raise_intervention(
+                    code="bag_unreachable", arm=self.arm, bag=row,
+                    aim_m=aim, reason=why)
+                raise PickUnreachableError(
+                    row, aim=aim, reason=why, signal=sig)
+        top_z = max(r["p_base"][2] for r in rows)
+        cruise_z = max(top_z + pcfg["cruise_clearance_mm"] / 1000.0,
+                       cur["position"][2])
+        # ②③ 移到物料上方并下降: 沿用『物料检测』页 motion_mode 设置
+        # (direct=一键直达一段直线;corridor=升越顶→转姿态→水平→降)
+        cur_rpy = quat_to_rpy_deg(cur["orientation"])
+        tgt_rpy = list(align["rpy_deg"]) if align else cur_rpy   # 对准姿态
+        # 实走的笛卡尔段 [(pos, rpy)]: 吸完由 _pick_retreat 逆序原路退回
+        path = []
+
+        def go(pos, rpy, name):
+            self.move_target(pos, rpy, name)
+            path.append(([float(v) for v in pos], [float(v) for v in rpy]))
+
+        def _corridor():
+            """分段走廊: 升越顶→(差>2°)转姿态→水平平移→降(不可达退层内)。
+            只在页面显式选 corridor 时走(不是兜底)。"""
+            self.set_phase("pick_hover")
+            now = self.end_pose()
+            rpy_now = quat_to_rpy_deg(now["orientation"])
+            self.say(f"② 分段走廊: 越顶 z={cruise_z:.3f}m"
+                     f"(最高面 {top_z:.3f}m+{pcfg['cruise_clearance_mm']:.0f}mm)"
+                     f"|水平行程 {horiz * 1000:.0f}mm")
+            go([now["position"][0], now["position"][1], cruise_z],
+               rpy_now, "lift")
+            if align and max(abs(a - b) for a, b in
+                             zip(tgt_rpy, rpy_now)) > 2.0:
+                go(self.end_pose()["position"], tgt_rpy, "rotate")
+            try:
+                go([aim_xy[0], aim_xy[1], cruise_z], tgt_rpy, "horizontal")
+            except RobotError as e:
+                layer_z = row["p_base"][2] + pcfg["hover_mm"] / 1000.0
+                self.say(f"越顶平移不可达({e});退层内走廊 z={layer_z:.3f}m")
+                go([aim_xy[0], aim_xy[1], layer_z], tgt_rpy, "horizontal")
+            self.set_phase("pick_descend")
+            go([aim_xy[0], aim_xy[1], aim_z], tgt_rpy, "descend")
+
+        self.set_phase("pick_hover")
+        if pcfg.get("motion_mode") == "direct":
+            # 一键直达: 当前位→袋心 aim 单段直线,姿态同步转到示教对准姿态。
+            # 规划不出(不可达/跳解护栏拒)时禁止退回分段走廊,也不停线:
+            # 挂起等人工确认,确认后跳过这袋吸下一袋(_manual_check_skip)。
+            dist = float(np.linalg.norm(
+                np.array(aim) - np.array(cur["position"])))
+            self.say(f"② 一键直达: 当前位→aim 一段直线 {dist * 1000:.0f}mm"
+                     "(规划不出则挂起等人工确认,不退回分段走廊)")
+            try:
+                go(aim, tgt_rpy, "direct")
+            except RobotError as e:
+                if getattr(e, "plan_failed", False):
+                    self._manual_check_skip(row, aim, str(e))
+                    return None
+                raise            # 运动后验证失败等: 臂已动,按原逻辑停线
+        else:
+            _corridor()
+        return {"aim_xy": aim_xy, "aim_z": aim_z, "tgt_rpy": tgt_rpy,
+                # 原路退回用: 来路 + 下探前位姿
+                "path": path,
+                "start_pos": [float(v) for v in cur["position"]],
+                "start_rpy": cur_rpy}
+
+    def scan_and_pick(self, from_current: bool = False):
+        """物料检测 + 吸取 —— 与『物料检测』页一步到位同款行为:
+        ①回放扫描位→YOLO+深度定位 ②③按 pick 配置 motion_mode 二选一:
+        direct=一键直达(当前位→aim 一段直线)/
+        corridor=升越顶→(差>2°)转对准姿态→水平平移→下降(仅页面显式选择)
+        ④下压(沿工具系 Z+/吸嘴轴向) ⑤真空/保持沿用 pick 配置。吸完后按
+        pick 配置 return_mode(与『物料检测』页同一个开关): safe(默认)=
+        沿下探来路原路退回下探前位姿再交给示教动作(_pick_retreat,
+        2026-12-04);none = 吸完即止,示教动作从筐内袋位直接接管(旧行为)。
+        每个子步独立 phase(scan/pick_hover/…/pick_grab):
+        运行徽章、单步确认与 phase_times 都按子步呈现,不再笼统一个"pick"。
+        from_current=True(流水线3 裁剪方案): A1 吸取位到位后调用 ——
+        不回放扫描位/悬停位,稳一稳直接从当前位姿(A1 末点)取帧检测,
+        A1 末点本身就是吸取悬停几何,后续对准/下压照常。
+
+        整箱顺序(2026-12-04): scan_once 已按 层(上→下)·右→左·固定位号
+        排好,队首 = 当前最高层最右一袋。队首直线规划不出 → 不停线: 臂
+        不动,发人工干预信号并挂起,人工点「继续」后跳过这袋(本次运行内
+        按位置记住)、重扫、按顺序吸下一袋;能吸的都跳过了才停线。"""
+        pcfg = pick_store.load_config()
+        if not from_current and not pcfg.get("scan_pose"):
+            raise ValueError("左臂扫描位未示教 —— 请在『物料检测』页"
+                             "『存当前为扫描位』")
+        rows = self._scan_for_pick(pcfg, from_current)
         if not rows:
             raise ValueError("物料检测未发现可吸取目标 —— 请补料,"
                              "或到『物料检测』页检查检测配置/光照")
-        row = rows[0]                                # 队首(高层优先)
         # ①+ 悬停位关节回放(不过 IK): 扫描位求视野、悬停位求吸取几何,
         # 料仓在工作空间边缘时二者不可兼得(2026-11-09 扫描位→袋的笛卡尔
         # IK 解分支翻转被 45° 护栏拒)。悬停位示教于袋上方·同解枝,
@@ -1606,80 +1745,21 @@ class ArmLoop:
                      f"({hover_pose.get('created', '?')} 示教)")
             self._traj([{"joints_deg": hover_pose["joints_deg"]}],
                        speed_store.get_speed(self.arm), "hover_replay")
-        self.say(f"吸取目标 #{row['order']}(层{row['layer']}) "
-                 f"{row['cls']} z={row['z_mm']:.0f}mm")
-        self.runner.runlog.event(
-            "scan", self.arm, rows=len(rows), target_order=row["order"],
-            layer=row["layer"], cls=row["cls"],
-            z_mm=round(float(row["z_mm"]), 1),
-            p_base_mm=[round(float(v) * 1000.0, 1) for v in row["p_base"]])
-        res = np.array(pcfg.get("residual_mm", [0, 0, 0]), float) / 1000.0
-        per = (pcfg.get("per_bag_residual_mm") or {}).get(str(row["order"]))
-        if per:
-            res = res + np.array(per, float) / 1000.0
-        aim_xy = np.array(row["p_base"][:2]) + res[:2]
-        aim_z = row["p_base"][2] + pcfg["hover_mm"] / 1000.0 + res[2]
-        cur = self.end_pose()
-        horiz = float(np.linalg.norm(aim_xy - np.array(cur["position"][:2])))
-        if horiz > pcfg["max_horiz_m"]:
-            raise ValueError(f"水平行程 {horiz * 1000:.0f}mm 超上限"
-                             f" {pcfg['max_horiz_m'] * 1000:.0f}mm")
-        align = pcfg.get("align")
-        if align:                                    # 深度护栏(台面高度)
-            dz = abs(aim_z - float(align["z_ref_m"]))
-            if dz > pcfg["max_dz_m"]:
-                raise ValueError(f"深度基准差 {dz * 1000:.0f}mm 超上限 "
-                                 f"{pcfg['max_dz_m'] * 1000:.0f}mm"
-                                 "(台面高度变了?重新校正)")
-        top_z = max(r["p_base"][2] for r in rows)
-        cruise_z = max(top_z + pcfg["cruise_clearance_mm"] / 1000.0,
-                       cur["position"][2])
-        # ②③ 移到物料上方并下降: 沿用『物料检测』页 motion_mode 设置
-        # (direct=一键直达一段直线;corridor=升越顶→转姿态→水平→降)
-        cur_rpy = quat_to_rpy_deg(cur["orientation"])
-        tgt_rpy = list(align["rpy_deg"]) if align else cur_rpy   # 对准姿态
-
-        def _corridor():
-            """分段走廊: 升越顶→(差>2°)转姿态→水平平移→降(不可达退层内)。"""
-            self.set_phase("pick_hover")
-            now = self.end_pose()          # 现读: direct 失败退回时臂已挪位
-            rpy_now = quat_to_rpy_deg(now["orientation"])
-            self.say(f"② 分段走廊: 越顶 z={cruise_z:.3f}m"
-                     f"(最高面 {top_z:.3f}m+{pcfg['cruise_clearance_mm']:.0f}mm)"
-                     f"|水平行程 {horiz * 1000:.0f}mm")
-            self.move_target([now["position"][0], now["position"][1],
-                              cruise_z], rpy_now, "lift")
-            if align and max(abs(a - b) for a, b in
-                             zip(tgt_rpy, rpy_now)) > 2.0:
-                self.move_target(self.end_pose()["position"], tgt_rpy, "rotate")
-            try:
-                self.move_target([aim_xy[0], aim_xy[1], cruise_z],
-                                 tgt_rpy, "horizontal")
-            except RobotError as e:
-                layer_z = row["p_base"][2] + pcfg["hover_mm"] / 1000.0
-                self.say(f"越顶平移不可达({e});退层内走廊 z={layer_z:.3f}m")
-                self.move_target([aim_xy[0], aim_xy[1], layer_z],
-                                 tgt_rpy, "horizontal")
-            self.set_phase("pick_descend")
-            self.move_target([aim_xy[0], aim_xy[1], aim_z], tgt_rpy, "descend")
-
-        self.set_phase("pick_hover")
-        if pcfg.get("motion_mode") == "direct":
-            # 一键直达: 扫描位→袋心 aim 单段直线,姿态同步转到示教对准
-            # 姿态(贴两端点高度横穿≈袋顶;途中避障靠扫描位摆放+行程护栏)
-            dist = float(np.linalg.norm(
-                np.array([aim_xy[0], aim_xy[1], aim_z]) -
-                np.array(cur["position"])))
-            self.say(f"② 一键直达: 扫描位→aim 一段直线 {dist * 1000:.0f}mm"
-                     "(贴袋顶高度横穿)")
-            try:
-                self.move_target([aim_xy[0], aim_xy[1], aim_z],
-                                 tgt_rpy, "direct")
-            except RobotError as e:
-                self.say(f"直达不可达({e});退回分段走廊")
-                _corridor()
-        else:
-            _corridor()
+        while True:
+            # 整箱顺序(2026-12-04): rows 已按 层(上→下)·右→左·固定位号排好;
+            # 本次运行里人工确认跳过的袋(按位置记)不再吸
+            cand = [r for r in rows if not self.runner.is_pick_deferred(r)]
+            if not cand:
+                skipped = "、".join(str(d.get("label") or "?")
+                                   for d in self.runner.pick_deferred)
+                raise ValueError(f"扫描到 {len(rows)} 袋,本次运行能吸的都已跳过"
+                                 f"({skipped}) —— 请人工处理后重新启动流水线")
+            ctx = self._pick_candidate(pcfg, cand[0], rows)
+            if ctx is not None:
+                break
+            # 有一袋挂起后人工确认了继续: 现场可能被动过,重扫再选下一袋
+            rows = self._scan_for_pick(pcfg, from_current, rescan=True)
+        aim_xy, aim_z, tgt_rpy = ctx["aim_xy"], ctx["aim_z"], ctx["tgt_rpy"]
         # ④ 下压(沿工具系 Z+/吸嘴轴向,与页面一致)
         press = float(pcfg.get("press_mm") or 0.0)
         if press > 0:
@@ -1690,12 +1770,63 @@ class ArmLoop:
             xy = [aim_xy[0] + float(dvec[0]), aim_xy[1] + float(dvec[1])]
             pz = aim_z + float(dvec[2])
             self.move_target([xy[0], xy[1], pz], tgt_rpy, "press")
+            ctx["path"].append(([xy[0], xy[1], pz],
+                                [float(v) for v in tgt_rpy]))
         # ⑤ 吸取: 真空方式沿用『物料检测』页设置(manual=保持窗口内人工
-        #    接真空;gripper=夹爪联动自动)。吸完即结束,不做垂直抬升
-        #    —— 由 A1 回放从当前位置直接接管(用户 2026-10-22 要求)
+        #    接真空;gripper=夹爪联动自动)。吸完后按同一页的『返回』设置:
+        #    safe(默认)= 沿下探来路原路退回下探前位姿(_pick_retreat),再由
+        #    示教动作接管;none = 吸完即止,示教动作从筐内袋位直接接管
+        #    (2026-10-22 的旧行为 —— 单点吸取时代定的,那时袋位就在吸取位)
         self.set_phase("pick_grab")
         self.runner.vacuum(self, "grab", vac=pcfg.get("vacuum"),
                            hold_s=float(pcfg.get("hold_s", 2.0)))
+        # ⑤+ 吸完上抬(可选, lift_mm>0;2026-12-04): 下压的反方向(工具 Z− =
+        #    吸嘴轴向上),与『物料检测』页同一个"上抬mm"。抬起后来路里袋面
+        #    高度的档位换成抬起点,原路退回从抬起点出发、不回降袋面。
+        lift = float(pcfg.get("lift_mm") or 0.0)
+        if lift > 0:
+            self.set_phase("pick_lift")
+            self.say(f"⑤ 吸完上抬: 沿吸嘴轴反方向(工具Z−)抬起 {lift:.1f}mm")
+            lp, lr = lift_target(self.end_pose(), lift)
+            self.move_target(lp, lr, "pick_lift")
+            lift_replaces_bag_level(ctx["path"], lp, lr, pressed=press > 0)
+        if pcfg.get("return_mode", "safe") == "safe":
+            self._pick_retreat(ctx)
+
+    def _pick_retreat(self, ctx: dict):
+        """⑥ 原路退回: 吸完沿下探来路把实走的笛卡尔段逆序重走,回到下探
+        前位姿(裁剪流水线 = A1 末点;回扫描位的方案 = 扫描位/悬停位)。
+        之后的示教动作(A2_place / A1_transfer)从这个料筐外的固定姿态
+        出发,而不是从筐内袋位做一次不受控的大关节插补(2026-11-30 用户:
+        回位路径与下探不同、先动大关节后动末端会打到)。
+        与『物料检测』页同一个 return_mode 开关、同一套走法
+        (pick_flow.PickJob._return_safe)。
+
+        吸完上抬过(lift_mm>0)时来路的袋面档位已换成抬起点
+        (lift_replaces_bag_level): 从抬起点直接去下一档,不回降袋面。
+        没有替代路径: 退回段规划不出/段后超差即停线 —— 此时臂吸着袋停在
+        筐内,真空不会自己断,须人工处理。"""
+        path = ctx.get("path") or []
+        if not path:
+            self.say("⑥ 原路退回: 本次没有已走的下探段,跳过")
+            return
+        self.set_phase("pick_retreat")
+        self.say(f"⑥ 原路退回: 沿下探来路逆序重走 {len(path)} 段,"
+                 "回下探前位姿(示教动作从这里接管)")
+        # 最后一档就是当前位(段后验证容差内),不必再走。其余各档用很紧的
+        # 容差判"已在该目标"(same_pose: 1.5mm/1° —— 放宽到段后验证的几毫米,
+        # 5mm 的下压段会被当成已到位跳过,退回线就偏了一个下压量)
+        n = 0
+        for pos, rpy in reversed(path[:-1]):
+            if same_pose(self.end_pose(), pos, rpy):
+                continue
+            n += 1
+            self.move_target(pos, rpy, f"pick_retreat{n}")
+        sp, sr = ctx["start_pos"], ctx["start_rpy"]
+        if not same_pose(self.end_pose(), sp, sr):
+            n += 1
+            self.move_target(sp, sr, f"pick_retreat{n}")
+        self.say(f"⑥ 原路退回完成: {n} 段,已回下探前位姿")
 
     # ------------------------------------------------------------ 循环体
     def _loop(self):
@@ -2665,6 +2796,8 @@ _SIM_PICK_TXT = {
     "pick_hover": "② 移到物料上方",
     "pick_descend": "③ 下降",
     "pick_press": "③ 下压",
+    "pick_lift": "⑤ 吸完上抬(下压反方向)",
+    "pick_retreat": "⑥ 原路退回下探前位姿",
 }
 
 
@@ -2891,6 +3024,14 @@ def _set_vacuum_valve(runner, on: bool, vac: dict):
 # ===========================================================================
 # 编排器
 # ===========================================================================
+# "本次运行已跳过的袋"按位置匹配的容差(米)。整箱里袋与袋最近也隔着
+# 一个层距(实测 ≈40mm)/半个位(≈35mm),重扫同一袋的点位噪声只有几 mm;
+# 30mm 落在两者之间。挪位超过它 = 当成新位置重新尝试。
+PICK_DEFER_TOL_M = 0.030
+# 某袋直线规划不出、流水线挂起等人工确认时的相位(计入循环等待时长)
+PICK_WAIT_PHASE = "wait_manual_check"
+
+
 class FlowRunner:
     """app.py 单例。start() 起两条臂线程;stop() 段边界软停。"""
 
@@ -2931,6 +3072,124 @@ class FlowRunner:
         self.valve_real = False
         self.timing: dict = {}
         self._sim_warnings: list = []         # 测试的就绪提示(启动日志里复述)
+        self.intervention: dict | None = None
+        self._on_intervention = None          # 可注入回调(测试用),缺省走 intervention.HUB.emit
+        # 某袋直线规划不出 → 流水线挂起等人工确认(2026-12-04): 臂线程阻塞在
+        # hold_for_manual_check,网页横幅「继续」/外部系统调 resume_manual_check
+        # 放行。不算失败、轮次不丢;软停/急停/终止照常生效(抛 _Abort)。
+        self._manual_hold: dict | None = None
+        self._manual_resume = threading.Event()
+        self.pick_deferred: list[dict] = []   # 本次运行已跳过的袋(按位置记)
+
+    def raise_intervention(self, *, code: str = "bag_unreachable",
+                           arm: str = "armleft", bag: dict | None = None,
+                           aim_m=None, reason: str = "",
+                           source: str = "flow",
+                           message: str | None = None,
+                           extra: dict | None = None) -> dict:
+        """发出需要人工干预信号(落盘日志 + 全局告警中心 + status 透出)。
+        message/extra 仅在给了时才传给回调(老的注入回调可能不认这两个键)。"""
+        cb = self._on_intervention or intervention.HUB.emit
+        kw = dict(code=code, source=source, arm=arm, bag=bag,
+                  aim_m=aim_m, reason=reason)
+        if message:
+            kw["message"] = message
+        if extra:
+            kw["extra"] = extra
+        sig = cb(**kw)
+        self.intervention = sig
+        self.note(f"🚨 人工干预 #{sig.get('id', '?')}: "
+                  f"{sig.get('message', reason)}")
+        self.runlog.event(
+            "intervention", arm, signal_id=sig.get("id"), code=code,
+            bag=sig.get("bag"), aim_mm=sig.get("aim_mm"),
+            reason=reason, message=sig.get("message"),
+            hold=bool(extra and extra.get("hold")))
+        return sig
+
+    # ------------------------------------------------ 袋不可达: 挂起等人工确认
+    MANUAL_RESUME_API = "/api/flow/manual_check/resume"
+
+    def hold_for_manual_check(self, arm: "ArmLoop", bag: dict | None,
+                              aim=None, reason: str = "") -> dict:
+        """臂线程调用: 目标袋直线规划不出 —— 臂不动,发人工干预信号,流水线
+        挂起并**阻塞**在这里,直到 resume_manual_check() 放行(返回信号);
+        软停/急停/终止 → 抛 _Abort(与段边界软停同款,臂停在当前位)。
+        相位 wait_manual_check: 计入循环的等待时长,报告甘特里是一段灰块。"""
+        info = intervention.format_bag_info(bag)
+        label = (info or {}).get("label", "?")
+        base = intervention.format_unreachable_message(info, str(reason or ""))
+        sig = self.raise_intervention(
+            code="bag_unreachable", arm=arm.arm, bag=bag, aim_m=aim,
+            reason=reason,
+            message=(f"{base} —— 流水线已暂停(臂停在当前位),"
+                     "处理完点「继续」: 跳过这袋,重扫后吸下一袋"),
+            extra={"hold": True, "resume_api": self.MANUAL_RESUME_API})
+        self._manual_resume.clear()
+        self._manual_hold = {"arm": arm.arm, "signal_id": sig.get("id"),
+                             "label": label, "reason": str(reason or ""),
+                             "bag": sig.get("bag"), "since": time.time()}
+        try:
+            arm.set_phase(PICK_WAIT_PHASE)
+            arm.say(f"⏸ 袋 {label} 直线规划不出,臂停在当前位;流水线暂停等"
+                    "人工检查 —— 处理完点页面顶部横幅的「继续」"
+                    "(跳过这袋,重扫后吸下一袋)")
+            self.runlog.event("manual_wait", arm.arm,
+                              signal_id=sig.get("id"), label=label,
+                              reason=str(reason or ""))
+            while not self._manual_resume.wait(timeout=0.4):
+                if self.abort_event.is_set() or not self._running:
+                    raise _Abort()
+        finally:
+            self._manual_hold = None
+        return sig
+
+    def manual_check_hold(self) -> dict | None:
+        """当前是否在等人工确认(供 status / 横幅 / 外部系统轮询);None=没在等。"""
+        h = self._manual_hold
+        if not h:
+            return None
+        out = {k: v for k, v in h.items() if k != "since"}
+        out["waited_s"] = round(time.time() - h["since"], 1)
+        return out
+
+    def resume_manual_check(self, signal_id=None, note: str = "") -> dict:
+        """人工确认继续(网页横幅「继续」/外部系统调接口): 放行挂起的臂线程
+        —— 它把这一袋记入本次运行已跳过,重扫后按顺序吸下一袋。
+        signal_id 给了且与当前挂起的信号不符 → 不放行(防误放行别的事)。"""
+        h = self._manual_hold
+        if h is None:
+            return {"ok": True, "resumed": False,
+                    "note": "流水线当前没有在等人工确认"}
+        if signal_id is not None and int(signal_id) != int(h["signal_id"]):
+            return {"ok": True, "resumed": False,
+                    "note": f"信号 #{signal_id} 不是当前挂起的那一条"
+                            f"(#{h['signal_id']}),未放行"}
+        self._manual_resume.set()
+        ack = intervention.HUB.ack(
+            signal_id=h["signal_id"], acked_by="resume",
+            note=note or f"继续: 跳过 {h.get('label')}")
+        return {"ok": True, "resumed": True, "label": h.get("label"),
+                "ack": ack}
+
+    def defer_pick(self, row: dict, reason: str = "") -> dict:
+        """把一袋记入"本次运行已跳过"。按**位置**记,不按标号: 标号随右边的
+        袋被吸走会变(剩 k 袋占 N-k+1..N),位置不变;人工把袋挪了位则不再
+        匹配,新位置会被重新尝试。"""
+        info = intervention.format_bag_info(row) or {}
+        d = {"label": info.get("label"),
+             "p_base": [float(v) for v in row["p_base"]],
+             "reason": str(reason or ""), "ts": time.time()}
+        self.pick_deferred.append(d)
+        return d
+
+    def is_pick_deferred(self, row: dict) -> bool:
+        try:
+            p = np.asarray(row["p_base"], float)
+        except (KeyError, TypeError, ValueError):
+            return False
+        return any(np.linalg.norm(p - np.asarray(d["p_base"], float))
+                   <= PICK_DEFER_TOL_M for d in self.pick_deferred)
 
     # ------------------------------------------------------------ 生命周期
     def start(self, robot: TianlianRobot | None, *, step_mode: bool = False,
@@ -2947,6 +3206,9 @@ class FlowRunner:
         valve_real: 测试中吸盘电磁阀是否同步真动(默认只占位)。"""
         if self._running:
             raise FlowError("流水线已在运行")
+        # 人工触发的新一次启动(含协作暂停后的恢复)= 已对上一条干预信号做
+        # 过处理;没处理的袋会再次触发新信号,不会丢告警
+        intervention.HUB.ack(acked_by="flow_start", note="新一次流水线启动")
         if rounds is None or rounds == 0:
             rounds = None
         elif (not isinstance(rounds, int) or isinstance(rounds, bool)
@@ -2981,6 +3243,11 @@ class FlowRunner:
         self.rounds = rounds
         self.abort_event.clear()
         self._failed = None
+        self.intervention = None
+        # 每次启动都是新的一次: 上次运行跳过的袋、挂起状态都不带过来
+        self._manual_hold = None
+        self.pick_deferred = []
+        self._manual_resume.clear()
         self.round_stats, self._rounds_done = [], 0
         self._round_prev_end = None
         self._cut_steps.clear()
@@ -3410,6 +3677,14 @@ class FlowRunner:
         return {
             "running": self.running,
             "failed": self._failed,
+            "intervention": self.intervention,
+            # 正在等人工确认(某袋直线规划不出,流水线挂起): None=没在等
+            "manual_check": self.manual_check_hold(),
+            # 本次运行已跳过的袋(人工确认过不可达),启动时清空
+            "pick_deferred": [{"label": d.get("label"), "reason": d.get("reason"),
+                               "p_base_mm": [round(v * 1000.0, 1)
+                                             for v in d["p_base"]]}
+                              for d in self.pick_deferred],
             "gate_mode": self.cfg.get("gate", {}).get("mode"),
             "step_mode": self.step_mode,
             "waiting_step": dict(self._step_label) or None,
