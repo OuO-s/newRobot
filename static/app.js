@@ -2418,18 +2418,24 @@ if (savedChPort) document.getElementById('chassisPort').value = savedChPort;
 // ===== 双臂流水线 =====
 let flCfg = null;
 let flPolling = false;
-// PBVS 对准自动插在这些动作之后(列表里用绿色分隔行标出)
-const FL_GATE_AFTER = {
-  armleft:  { A1_transfer: 'PBVS 对准 · 中间件' },
-  armright: { B1_approach: 'PBVS 对准 · 中间件',
-              B3_transfer: 'PBVS 对准 · 料仓' },
-};
-// 左臂 A1 之前的视觉吸取序列(全自动,无需示教;渲染在动作列表最上方)
+// (PBVS 分隔行不再写死在 A1/B1/B3 之后: 位置随 方案形态 × 闸门模式 × 各站启用
+//  现算,见 flGateSeps —— 流水线3 的 PBVS 已挪到启动处,旧的逐站提示是错的)
+// 左臂 A1 之前的视觉吸取序列(全自动,无需示教;渲染在动作列表最顶部 —— 经典流程)
 const FL_PICK_STEPS = [
   ['① 物料检测', '回扫描位 → 取帧 → YOLO+深度 → 基座系定位/分层,选最高层队首'],
   ['② 移到物料上方+下降', '路径沿用『物料检测』页设置: 一键直达=一段直线(不可达自动退分段走廊)/ 分段走廊=升越顶→转姿态→水平→降'],
   ['③ 下压', '沿吸嘴轴向(工具Z+)压入 press_mm(页面设置 0 则跳过)'],
   ['④ 吸取', '保持窗口内人工接真空(方式沿用『物料检测』页设置),吸完 A1 直接接管'],
+];
+// 流水线3(裁剪)的视觉吸取: A1 到位后才开始、不回扫描位(A1 末点就是吸取悬停位)
+// —— 夹在 A1 与 A2 之间,每轮 2 次。行格式见 flAutoBox 的 lines。
+const FL_PICK_STEPS_CUT = [
+  ['时机', 'A1 到位后开始,每轮 2 次(第①摞、第②摞)'],
+  ['① 物料检测', '原位稳一稳后直接取帧 → YOLO+深度 → 基座系定位/分层,选最高层队首(没检到目标 = 停线)'],
+  ['② 移到物料上方+下降', '路径沿用『物料检测』页设置: 一键直达=一段直线(不可达自动退分段走廊)/ 分段走廊=升越顶→转姿态→水平→降'],
+  ['③ 下压', '沿吸嘴轴向(工具Z+)压入 press_mm(页面设置 0 则跳过)'],
+  ['④ 吸取', '真空方式沿用『物料检测』页设置;吸完不抬升'],
+  ['↓ 吸住后', '进入示教动作 A2'],
 ];
 // 运行徽章的 phase → 中文标签(左臂吸取子步 + 示教动作 + 等待)
 const FL_PHASE_LABEL = {
@@ -2564,6 +2570,14 @@ function flPBVSLayout(cfg) {
   const cutter = cfg && cfg.cutter && cfg.cutter.enabled;
   const wrap = document.getElementById('flPBVSR2Wrap');
   if (wrap) wrap.style.display = cutter ? 'none' : '';
+  // 两张臂卡头部的"执行顺序"说明二选一: 经典文字原样,流水线3 换裁剪版
+  // (经典版写着 A1 → PBVS对准 → A2;流水线3 的 PBVS 已挪到启动处)
+  for (const [cutId, clsId] of [['flOrderLCut', 'flOrderL'],
+                                ['flOrderRCut', 'flOrderR']]) {
+    const c = document.getElementById(cutId), n = document.getElementById(clsId);
+    if (c) c.style.display = cutter ? '' : 'none';
+    if (n) n.style.display = cutter ? 'none' : '';
+  }
   const lt = document.getElementById('flPBVSLTitle');
   if (lt) lt.textContent = cutter
     ? '🦾 左臂 PBVS · 裁剪放料区(观察位 = A2 点2 · 启动时测一次,Δ 应用于本轮全部动作/轮次)'
@@ -2724,11 +2738,274 @@ function flBinActionRow(arm, name, a) {
   return box;
 }
 
+// ---- 动作列表里的自动步骤标注(只显示,不参与任何控制) ---------------------
+// 两类元素,都插在动作卡之间,位置照抄 flow.py 的实际执行序:
+//   ⇣ 绿色分隔行  = PBVS 对准闸门(flGateSeps)
+//   虚线框 / 灰字行 = 其余自动步骤(视觉吸取、等推杆、断真空、置令牌、夹爪整形…)
+// 全部按**已保存**的方案配置现算: 开关一变(跳过视觉吸取 / 沿用右臂启动误差 /
+// 校准期间左臂不动 / 夹爪插槽 / 双仓…),标注跟着变。块里没有任何按钮/控件,
+// 点击会被 flHandleAction 忽略(它只认 data-op)。
+function flCutterOn(cfg) {
+  return !!(cfg && cfg.cutter && cfg.cutter.enabled);
+}
+
+// ⇣ 分隔行: 返回 {动作名: 文字},渲染在该动作卡之后,与 flow.py 的闸门调用点
+// 一一对应:
+//   经典流程(流水线1/2): A1 后测中间件站、B1 后测中间件站、B3 后测料仓站
+//     (_loop_left / _loop_right 的 _gate_or_skip)
+//   流水线3(裁剪): 过程闸门不存在,每臂只剩一处 ——
+//     左臂 = 每次到 A2 等待点(等完推杆)走放料区闸门(_loop_left_cutter);
+//     右臂 = 启动PBVS(_startup_pbvs),排在 B0 之后、B1 之前;verify/off 不测。
+// off(T0 纯回放)/该站停用/观察位动作没有路点 = 运行时不会测,这里就不显示。
+function flGateSeps(cfg, arm) {
+  const out = {};
+  const a = (cfg.arms || {})[arm] || {};
+  const acts = a.actions || {};
+  const g = cfg.gate || {};
+  const mode = g.mode || 'verify';
+  if (mode === 'off') return out;
+  const on = slot => !!slot && slot.enabled !== false;
+  const hasPts = name => !!(((acts[name] || {}).waypoints) || []).length;
+  if (flCutterOn(cfg)) {
+    if (arm === 'armleft') {
+      if (on(a.align) && hasPts('A2_place')) {
+        out.A2_place = mode !== 'startup'
+          ? '⇣ PBVS 对准 · 裁剪放料区(自动 · 每次到 A2 等待点都测,对准后才放料) ⇣'
+          : g.share_startup
+            ? '⇣ 启动 PBVS · 裁剪放料区(已勾『左臂沿用右臂启动误差』: 右臂定标成功则这里不测,没定标才在 A2 等待点测一次) ⇣'
+            : '⇣ 启动 PBVS · 裁剪放料区(自动 · 仅首轮: 到 A2 等待点等完推杆后测一次,Δ 应用于左臂全程,此后不再测) ⇣';
+      }
+    } else if (mode === 'startup' && on(a.align) && a.align.ref
+               && hasPts('B2_pick')) {
+      out.B0_pre = ((a.align.obs_pose || {}).joints_deg)
+        ? '⇣ 启动 PBVS · 裁剪取料位(自动 · 仅首轮: 先回观察位测一次,Δ 应用于右臂全程,此后不再测) ⇣'
+        : '⇣ 启动 PBVS · 裁剪取料位(自动 · 仅首轮: 就位 B2 点1 后测一次,Δ 应用于右臂全程,此后不再测) ⇣';
+    }
+    return out;
+  }
+  const stations = arm === 'armleft'
+    ? [['A1_transfer', a.align, '中间件']]
+    : [['B1_approach', a.align, '中间件'], ['B3_transfer', a.align2, '料仓']];
+  const live = stations.filter(([act, slot]) => on(slot) && hasPts(act));
+  if (mode === 'startup') {
+    // 启动测一次: 只有第一个启用站真测,之后的站与轮次全跳过(_gate_or_skip)
+    const first = live[0];
+    if (first) out[first[0]] =
+      `⇣ ${first[2]}站 · 启动 PBVS(自动 · 仅首轮在这里测一次,Δ 应用于该臂全程,之后的站与轮次都不再测) ⇣`;
+  } else {
+    for (const [act, slot, name] of live)
+      out[act] = `⇣ PBVS 对准 · ${name}(自动,对准后才播下一个动作) ⇣`;
+  }
+  return out;
+}
+
+function flGateSep(text) {
+  const sep = document.createElement('div');
+  sep.style.cssText = 'text-align:center;padding:1px 0;font-size:12px;color:#6dd49a;';
+  sep.textContent = text;
+  return sep;
+}
+
+// 虚线框: 标题一行 + lines(每行 = [标签, 说明, 是否仅首轮])
+function flAutoBox(color, title, lines) {
+  const box = document.createElement('div');
+  box.style.cssText =
+    `border:1px dashed ${color};border-radius:6px;padding:5px 10px;` +
+    `margin:2px 0 6px 34px;font-size:13px;line-height:1.75;color:${color};`;
+  box.innerHTML =
+    `<div>${title}</div>` +
+    lines.map(([tag, text, once]) =>
+      `<div style="padding-left:1.2em;"><b>${tag}</b>` +
+      (once ? '<span style="border:1px solid currentColor;border-radius:4px;' +
+              'padding:0 5px;font-size:11px;margin-left:6px;opacity:.85;">仅首轮</span>' : '') +
+      ` <span class="muted">— ${text}</span></div>`).join('');
+  return box;
+}
+
+// 灰字单行提示
+function flNote(text) {
+  const d = document.createElement('div');
+  d.className = 'muted';
+  d.style.cssText = 'margin:0 0 6px 34px;';
+  d.textContent = text;
+  return d;
+}
+
+// 夹爪整形插槽(『动作间夹爪整形』卡)的回显: 没启用返回 null
+function flGripText(r, arm, slot) {
+  const g = ((r.config.arms[arm] || {}).post_grippers || {})[slot];
+  if (!g || !g.enabled) return null;
+  const where = (((r.post_grip_slots || {})[arm] || {})[slot] || slot);
+  return `夹爪开口→${g.position},等 ${g.wait_s}s(『动作间夹爪整形』卡的 ${where} 插槽)`;
+}
+function flGripLine(r, arm, slot) {
+  const t = flGripText(r, arm, slot);
+  return t ? flNote('🤏 夹爪整形(自动): ' + t) : null;
+}
+
+// ---- 流水线3(裁剪)各隐藏步骤的内容(顺序 = flow.py 实际执行序) ----
+// 左臂 · 列表顶部: 轮首(_loop_left_cutter 循环体开头)
+function flRoundStartBox(r) {
+  const cfg = r.config, g = cfg.gate || {};
+  const startup = (g.mode || 'verify') === 'startup';
+  const lines = [];
+  if (startup && g.left_wait_cal)
+    lines.push(['⏳ 等右臂校准完',
+      '勾了『校准期间左臂不动』: 先等右臂启动 PBVS 校准收尾,左臂和升降台才开始动作', true]);
+  const gs = flGripText(r, 'armleft', 'start');
+  if (gs) lines.push(['🤏 夹爪整形(循环首)', gs]);
+  lines.push(['⬆ 升降回零',
+    '升降台先升到最高(撞上限位),保证后面"从最高点降 N 圈 = 中间点"的基准', true]);
+  lines.push(['🔁 升降到中间点(后台)',
+    `与吸第①摞并行: 等上一轮推②完成 → 等右臂取走(EMPTY)→ 升降台从最高点降 ${+(cfg.cutter || {}).middle_revs || 11} 圈到中间点(第①摞接料高度);▶ 左臂测试不等 EMPTY`]);
+  if (startup && g.share_startup)
+    lines.push(['🧭 沿用右臂启动误差',
+      '勾了『左臂沿用右臂启动误差』: 等右臂启动 PBVS 定标完,把同一 Δ 换算到左臂基座系后应用到左臂全部路点;右臂没定标时左臂改用自己的 PBVS 配置', true]);
+  return flAutoBox('#6da8d4', '🔁 轮首(自动 · 每轮一遍,标"仅首轮"的只跑第一次)', lines);
+}
+
+// 左臂 · A1 之后: 视觉吸取(_pick_or_skip —— 夹在 A1 与 A2 之间,每轮 2 次)
+function flPickBox(r) {
+  if (r.config.arms.armleft.skip_pick) {
+    return flAutoBox('#8aa7b0', '👁 视觉吸取 —— 已跳过(左臂 PBVS 卡勾了『跳过视觉吸取』)', [
+      ['A1 到位后', '不检测、不动臂、不吸真空,直接去 A2'],
+      ['放料', 'A2 处只发断真空指令,令牌/推杆/升降时序不变'],
+    ]);
+  }
+  return flAutoBox('#6dd49a', '👁 视觉吸取(自动 · 无需示教,参数沿用『物料检测』页)',
+                   FL_PICK_STEPS_CUT);
+}
+
+// 左臂 · A2 之后 ①: 在 A2 等待点(末点)等推杆让位
+function flWaitPushBox(r) {
+  return flAutoBox('#6da8d4', '⏳ 等推杆让位(自动 · 到 A2 等待点之后,每轮 2 次)', [
+    ['第①摞', '等上一轮推②回位(托盘让出来)才放;通常吸料途中已完成,到点即过。首轮没有上一轮,不等'],
+    ['第②摞', '等推①发出并回位(回位 = 升降已在最低)才放;到点时已回则直接放'],
+  ]);
+}
+
+// 左臂 · A2 之后 ②: 断真空放料 → 后台推①/推② → 置 FILLED
+function flPlaceBox(r) {
+  const L = r.config.arms.armleft;
+  const n = ((((L.actions || {}).A2_place || {}).waypoints) || []).length;
+  const mode = (L.vacuum_release || {}).mode || 'manual';
+  const how = mode === 'valve' ? '断电磁阀放料'
+    : mode === 'gripper' ? '夹爪联动放料' : '进人工断真空窗口(手动模式)';
+  const lines = [[
+    '⚡ 断真空放料',
+    n <= 2
+      ? `A2 现 ${n} 点示教: 末点既是等待位也是释放位 —— 等完推杆后由流程直接${how}`
+      : `A2 现 ${n} 点示教: 先只走到点2 等推杆/对准,再回放点3 起的下降·释放段(真空按本动作行的「真空」设置在段内触发;没配释放 = 推②前停线)`]];
+  lines.push(
+    ['↪ 推①(后台)', '第①摞放好后,等升降已在中间点 → 推去剪切第①摞,回程升降降到最低(与吸第②摞并行)'],
+    ['↪ 推②(后台)', '第②摞放好后,先校验本轮已放满 2 摞(不足 = 停线,不推空仓)→ 推去剪切第②摞,回程升降升到最高'],
+    ['📨 FILLED', '推②完成即置 FILLED,通知右臂来夹取;左臂不等,立刻回 A1 进下一轮']);
+  return flAutoBox('#6da8d4', '🔓 断真空放料 → 推① / 推②(自动 · 推杆在后台走)', lines);
+}
+
+// 右臂 · B0 之后: 提前就位 B2 点1(B2 没路点 = 整段就位/等料都不做,返回 null)
+function flReadyBox(r) {
+  const b2 = ((r.config.arms.armright || {}).actions || {}).B2_pick || {};
+  if (!(b2.waypoints || []).length) return null;
+  return flAutoBox('#6da8d4', '🚶 提前就位(自动 · 每轮)', [
+    ['就位', '先只走 B2 的点1(夹取接近位),把接近行程在等料时走掉;B2 后面的点等 FILLED 到了才走'],
+  ]);
+}
+const FL_WAIT_FILLED =
+  '⏳ 等 FILLED(自动): 左臂两摞放好、推②完成且升降到最高才开始夹取;启动首轮台面是空的,' +
+  '右臂先待命属正常(▶ 右臂测试是单臂模式,不等 FILLED)';
+
+// 右臂 · B2 / B4 之后: 夹爪整形插槽(流水线3 右臂的"夹"和"放"就靠它)
+function flGripDoneBox(r, slot, title, verb, extra) {
+  const t = flGripText(r, 'armright', slot)
+    || `『动作间夹爪整形』卡的 ${(((r.post_grip_slots || {}).armright || {})[slot] || slot)} 插槽未启用 —— 夹爪不动作`;
+  return flAutoBox('#6da8d4', title, [[verb, t], ...extra]);
+}
+
+// 动作卡之后插入: ⇣ 分隔行 + 自动步骤块(顺序 = 实际执行顺序)
+function flAppendAfter(el, arm, name, r, seps) {
+  const cfg = r.config;
+  const put = node => { if (node) el.appendChild(node); };
+  const sep = seps[name] ? flGateSep(seps[name]) : null;
+  if (!flCutterOn(cfg)) {
+    // ---- 经典流程: 保持原样,只补左臂两条令牌提示(_loop_left) ----
+    if (arm === 'armleft' && name === 'A1_transfer') {
+      put(sep);
+      // center_serialize 关着时,左臂对准完先等右臂取走上一件才播 A2
+      if (!(cfg.safety || {}).center_serialize)
+        put(flNote('⏳ 等 EMPTY(自动): 右臂把上一件中间件取走后,才播 A2'));
+    } else if (arm === 'armleft' && name === 'A2_place') {
+      put(flNote('📨 置 FILLED(自动): 通知右臂来取料,左臂接着进下一轮'));
+    } else {
+      put(sep);
+    }
+    return;
+  }
+  // ---- 流水线3(裁剪) ----
+  if (arm === 'armleft') {
+    if (name === 'A1_transfer') {
+      put(flPickBox(r));                     // 视觉吸取夹在 A1 与 A2 之间
+      put(flGripLine(r, arm, name));         // A1 插槽在吸取之后才执行
+    } else if (name === 'A2_place') {
+      put(flWaitPushBox(r));
+      put(sep);                              // 闸门夹在"等完推杆"与"断真空"之间
+      put(flPlaceBox(r));
+    }
+    return;
+  }
+  if (name === 'B0_pre') {
+    // 整线启动顺序(都在 B0 之后、B1 之前): 记了独立观察位 = 先回观察位测 →
+    // 就位 B2 点1;没记 = 先就位 B2 点1 → 到位再测;之后都停在点1 等 FILLED
+    const obsFirst = !!((((cfg.arms.armright || {}).align || {}).obs_pose || {})
+                        .joints_deg);
+    const ready = flReadyBox(r);
+    put(flGripLine(r, arm, name));
+    if (obsFirst) put(sep);
+    put(ready);
+    if (!obsFirst) put(sep);
+    if (ready) put(flNote(FL_WAIT_FILLED));
+    return;
+  }
+  if (!['B2_pick', 'B4_place'].includes(name)) put(flGripLine(r, arm, name));
+  if (name === 'B2_pick') {
+    put(flGripDoneBox(r, 'B2_pick', '🤏 夹取收尾(自动)', '✊ 闭爪', [[
+      '📨 EMPTY',
+      '闭爪之后才置 EMPTY(先夹紧再交令牌): 通知左臂"右臂已取走",升降台才会降到中间点接下一轮']]));
+  } else if (name === 'B4_place') {
+    put(flGripDoneBox(r, 'B4_place', '👐 放料收尾(自动)', '✋ 松爪', []));
+  }
+}
+
+// 动作列表末尾(一轮走完处)
+function flAppendTail(el, arm, r) {
+  const cfg = r.config;
+  if (arm === 'armleft' && flCutterOn(cfg)) {
+    el.appendChild(flNote('↻ 回到 A1: 本轮内 A1 → 视觉吸取 → A2 再走一遍(第②摞);两摞放好、推②发出后进下一轮'));
+    const g = flGripLine(r, arm, 'A2_place');      // A2 插槽在推②发出之后才执行
+    if (g) el.appendChild(g);
+  }
+  const bins = (cfg.arms.armright || {}).bins || {};
+  if (arm === 'armright' && bins.enabled) {
+    const only = bins.only || 'auto', k = +bins.rounds_per || 2;
+    const how = only === 'L' ? '仓选择已锁定,只跑 ⬅ 左仓'
+      : only === 'R' ? '仓选择已锁定,只跑 ➡ 右仓'
+      : `每 ${k} 轮切一仓: 第 1~${k} 轮走左仓路线,第 ${k + 1}~${2 * k} 轮走右仓路线,如此交替`;
+    el.appendChild(flNote(`🔀 双仓投放(自动): B3/B4/B5 按当轮的仓走各自路线 —— ${how}`));
+  }
+}
+
 function flRenderActions(arm, containerId, r) {
   const el = document.getElementById(containerId);
   el.innerHTML = '';
-  // 左臂: 视觉吸取序列(①-⑤ 全自动)显示在 A1 之前,与 PBVS 分隔行同款风格
-  if (arm === 'armleft') {
+  const cfg = r.config;
+  const cutter = flCutterOn(cfg);
+  const seps = flGateSeps(cfg, arm);     // ⇣ 分隔行: 哪些动作后有、写什么
+  if (arm === 'armleft' && cutter) {
+    // 流水线3: 视觉吸取挪到 A1 之后(见 flAppendAfter),顶部换成轮首的升降/等待
+    el.appendChild(flRoundStartBox(r));
+  }
+  // 左臂(经典流程): 视觉吸取序列(①-⑤ 全自动)显示在 A1 之前,与 PBVS 分隔行同款风格
+  if (arm === 'armleft' && !cutter) {
     const box = document.createElement('div');
     box.style.cssText =
       'border:1px dashed #6dd49a;border-radius:6px;padding:6px 10px;' +
@@ -2740,21 +3017,18 @@ function flRenderActions(arm, containerId, r) {
         `<div><b>${t}</b> <span class="muted">— ${d}</span></div>`).join('') +
       '<div class="muted">↓ 吸住后进入示教动作 A1</div>';
     el.appendChild(box);
+    // center_serialize 开着时,吸取后先等右臂取走上一件才进 A1(_loop_left)
+    if ((cfg.safety || {}).center_serialize)
+      el.appendChild(flNote('⏳ 等 EMPTY(自动): 右臂把上一件中间件取走后,才进 A1'));
   }
-  const acts = r.config.arms[arm].actions;
+  const acts = cfg.arms[arm].actions;
   const binsOn = arm === 'armright'
-    && !!((r.config.arms.armright || {}).bins || {}).enabled;
+    && !!((cfg.arms.armright || {}).bins || {}).enabled;
   for (const name of Object.keys(acts)) {
     const a = acts[name];
     if (binsOn && ['B3_transfer', 'B4_place', 'B5_extra'].includes(name)) {
       el.appendChild(flBinActionRow(arm, name, a));
-      const gate = (FL_GATE_AFTER[arm] || {})[name];
-      if (gate) {
-        const sep = document.createElement('div');
-        sep.style.cssText = 'text-align:center;padding:1px 0;font-size:12px;color:#6dd49a;';
-        sep.textContent = `⇣ ${gate}(自动,对准后才播下一个动作) ⇣`;
-        el.appendChild(sep);
-      }
+      flAppendAfter(el, arm, name, r, seps);
       continue;
     }
     const vac = a.vacuum;
@@ -2813,14 +3087,9 @@ function flRenderActions(arm, containerId, r) {
       });
       el.appendChild(sub);
     }
-    const gate = (FL_GATE_AFTER[arm] || {})[name];
-    if (gate) {
-      const sep = document.createElement('div');
-      sep.style.cssText = 'text-align:center;padding:1px 0;font-size:12px;color:#6dd49a;';
-      sep.textContent = `⇣ ${gate}(自动,对准后才播下一个动作) ⇣`;
-      el.appendChild(sep);
-    }
+    flAppendAfter(el, arm, name, r, seps);   // ⇣ 分隔行 + 自动步骤标注
   }
+  flAppendTail(el, arm, r);
 }
 
 async function flHandleAction(e) {

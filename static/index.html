@@ -505,8 +505,9 @@
           运行日志会记录当时用的方案名。</p>
       </div>
       <div class="card">
-        <h3>使用步骤(第一次跑通按这个顺序)</h3>
-        <ol class="muted" style="margin:6px 0 2px 18px;line-height:1.9;">
+        <details id="flHelp">
+        <summary style="cursor:pointer;font-size:14px;font-weight:600;color:#8eb6ff;letter-spacing:.5px;">📖 使用步骤 / 帮助(第一次跑通按这个顺序 · 点我展开)</summary>
+        <ol class="muted" style="margin:8px 0 2px 18px;line-height:1.9;">
           <li><b>右臂手眼标定</b>(一次性,方法见下卡;左臂已有)。</li>
           <li><b>贴码</b>:中间件贴左臂能看到的码、右臂能看到的码,料仓贴一张。
             类型可选 <b>ArUco</b>(ID 默认 0/1/2)或 <b>QR 二维码</b>(黑白/红金均可,
@@ -523,9 +524,13 @@
           <li><b>联调</b>:勾"单步确认模式" → ▶启动,每步看一眼点"确认本步";
             也可先 ▶左臂测试 / ▶右臂测试(各只跑 1 个循环自动停,不等另一臂,
             前置检查也只查该臂 —— 左臂跑 料筐→中间件,右臂跑 中间件→料仓)。</li>
-          <li><b>正式运行</b>:取消单步 → ▶启动。<b>PBVS 对准全自动</b>插在
-            A1 之后、B1 之后、B3 之后执行,不用手动点。</li>
+          <li><b>正式运行</b>:取消单步 → ▶启动。<b>PBVS 对准全自动</b>,不用手动点;
+            它插在哪、测几次由『PBVS 对准』卡的模式决定,动作列表里的绿色 ⇣ 提示行
+            就是实际执行的位置 —— 经典流程(流水线1/2)逐站对准(A1 之后、B1 之后、
+            B3 之后,对准后才播下一个动作);流水线3(裁剪)只在启动首轮测一次,
+            Δ 应用于全程,过程中不再停线。</li>
         </ol>
+        </details>
       </div>
 
       <div class="card">
@@ -717,7 +722,9 @@
 
       <div class="card">
         <h3>🦾 左臂:视觉吸料 → 放中间件</h3>
-        <p class="muted">
+        <!-- 执行顺序说明: 经典流程用 flOrderL,流水线3(裁剪)用 flOrderLCut —— 由 app.js
+             flPBVSLayout 按方案形态二选一显示(经典文字保持原样) -->
+        <p class="muted" id="flOrderL">
           吸料部分<b>全由视觉自动执行</b>(与『物料检测』页一步到位同款:参数、吸真空方式
           沿用其设置;扫描位也在该页示教;检测模型也用该页当前所选,卫龙袋/海带共用同一服务)。
           每轮循环执行顺序:<br>
@@ -728,6 +735,14 @@
           → ⑤ 垂直抬升(自动) → A1(示教) → PBVS对准(自动) → A2(示教)</b>。<br>
           你只需示教 A1 / A2(加上『物料检测』页的扫描位)。
         </p>
+        <p class="muted" id="flOrderLCut" style="display:none">
+          流水线3(裁剪):左臂每轮吸放<b>两摞</b>,<b>A1 → A2 每轮走两遍</b>(第①摞、第②摞)。
+          吸料同样由视觉自动执行(参数、吸真空方式沿用『物料检测』页),A1 末点就是吸取悬停位,不回扫描位。<br>
+          <b>轮首(后台: 升降降到中间点)→ A1(示教)→ 视觉吸取(自动)→ A2 到点2 → 等推杆让位 → 断真空放料
+          → A1 → 视觉吸取(自动)→ A2 回点2 → 等推①回位 → 断真空放料 → 推②(后台)→ 置 FILLED</b>。<br>
+          你只需示教 A1 / A2。每一步之间夹的自动动作,在下方动作列表里用虚线框逐个标出
+          (随各开关变化,以那里为准)。
+        </p>
         <div id="flActsLeft"></div>
         <p class="muted" style="margin:6px 0 0;">左臂 PBVS 的启停/码参数/参考记录测试都在上方
           <b>「PBVS 参考(每臂一处)」</b>卡片。</p>
@@ -735,8 +750,16 @@
 
       <div class="card">
         <h3>🦿 右臂:取中间件 → 放料仓</h3>
-        <p class="muted">执行顺序:<b>B0(可选) → B1 → PBVS对准·中间件(自动) → B2 →
+        <p class="muted" id="flOrderR">执行顺序:<b>B0(可选) → B1 → PBVS对准·中间件(自动) → B2 →
           B3 → PBVS对准·料仓(自动) → B4</b>。对准之后再播 B2/B4 下降动作。</p>
+        <p class="muted" id="flOrderRCut" style="display:none">
+          流水线3(裁剪):<b>PBVS 只在启动时测一次</b>(『启动测一次』模式且右臂 PBVS 已启用),
+          之后过程中不再对准。<br>
+          <b>就位 B2 点1 → 等 FILLED(自动)→ B2 夹取 → 闭爪 · 置 EMPTY(自动)
+          → B3 → B4 → 松爪(自动)→ B5(可选)</b>。<br>
+          夹爪开合在『🤏 动作间夹爪整形』卡配置;每一步之间夹的自动动作,
+          在下方动作列表里用虚线框标出(随各开关变化,以那里为准)。
+        </p>
         <div class="row" style="margin:2px 0 8px;flex-wrap:wrap;gap:8px;align-items:center;border:1px dashed #456;border-radius:6px;padding:6px 10px;">
           <b>📦 双仓投放</b>
           <label title="启用后 B3/B4/B5 示教区拆成『⬅左仓/➡右仓』两列分别示教,运行按轮次自动切仓:每 K 轮切一仓交替。停用=全部按左仓(原单仓行为)"><input type="checkbox" id="flBinsEn" /> 启用</label>
@@ -1098,6 +1121,6 @@
   </main>
 
   <div id="toast" class="toast"></div>
-  <script src="/static/app.js?v=20261203-leftwait"></script>
+  <script src="/static/app.js?v=20261203-uilayout"></script>
 </body>
 </html>
