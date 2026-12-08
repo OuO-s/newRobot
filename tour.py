@@ -1049,6 +1049,8 @@ class TourRunner:
         note = (f"质量 {out.get('quality_before')}→{out.get('quality_after')}"
                 f",修正 {out.get('shift_cm')}cm/{out.get('dyaw_deg')}°"
                 f",用时 {out.get('seconds')}s")
+        if out.get("reset_done"):
+            note += "(底盘先报定位异常,重置定位状态后重试才成功)"
         self._log("重定位成功: " + note)
         return {"note": note}
 

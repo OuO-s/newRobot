@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import tempfile
 import time
@@ -110,6 +111,12 @@ DEFAULTS: dict = {
             # 指令,令牌/机构时序不变)。按方案独立保存,默认关;老方案文件
             # 不带此键=关。
             "skip_pick": False,
+            # 颠倒袋转正(2026-12-07): 扫描判出袋头朝下(头尾调了 180°)的袋,
+            # A2 点1→点2 这一段里只把 J7 转 j7_deg(默认 −180°=J7 负向;J7 轴就是
+            # 法兰/吸嘴轴,吸嘴位置不动),其余关节照示教走;放完回 A1 时 J7 随
+            # 关节回放自己转回。按方案独立保存,默认关;老方案文件不带此键=关。
+            # 只在裁剪方案生效(经典流程的 A2 是笛卡尔重锚,带不了 180° 自转)。
+            "upright_fix": {"enabled": False, "j7_deg": -180.0},
             "align": {
                 "enabled": True,
                 "marker": {"type": "aruco", "id": 0},   # 中间件码(左臂视角)
@@ -595,6 +602,26 @@ def update_config(patch: dict) -> dict:
             if not isinstance(p["skip_pick"], bool):
                 raise ValueError("armleft.skip_pick 只能是 true/false")
             slot["skip_pick"] = p["skip_pick"]
+        if arm == "armleft" and "upright_fix" in p:
+            # 颠倒袋转正(2026-12-07): 只收布尔开关 + 非零 J7 转角(度,负=J7 负向)
+            u = p["upright_fix"] or {}
+            cur = slot.setdefault(
+                "upright_fix",
+                dict(DEFAULTS["arms"]["armleft"]["upright_fix"]))
+            if "enabled" in u:
+                if not isinstance(u["enabled"], bool):
+                    raise ValueError("armleft.upright_fix.enabled 只能是 true/false")
+                cur["enabled"] = u["enabled"]
+            if "j7_deg" in u:
+                try:
+                    v = float(u["j7_deg"])
+                except (TypeError, ValueError):
+                    raise ValueError("armleft.upright_fix.j7_deg 需为数字(度)") \
+                        from None
+                if not (math.isfinite(v) and 1.0 <= abs(v) <= 359.0):
+                    raise ValueError("armleft.upright_fix.j7_deg 需为 1~359 或 "
+                                     "−359~−1(度;负=J7 负向,转正颠倒袋用 −180)")
+                cur["j7_deg"] = v
         if "cam_role" in p:
             if p["cam_role"] not in ("left", "head", "right"):
                 raise ValueError("cam_role 只能是 left/head/right")
@@ -1041,6 +1068,31 @@ def readiness(cfg: dict | None = None, only: str | None = None) -> dict:
         warnings.append("左臂视觉吸取已跳过(『跳过视觉吸取』已勾选): A1 到位后"
                         "不检测、不吸取,直接去 A2,A2 处只发断真空指令 —— "
                         "仅用于测 PBVS/放料位,正式跑前取消勾选")
+    # —— 颠倒袋转正(arms.armleft.upright_fix,2026-12-07): 生效条件逐项提示 ——
+    uf = la.get("upright_fix") or {}
+    if want_l and uf.get("enabled"):
+        a2n = len(la["actions"]["A2_place"]["waypoints"])
+        if la.get("skip_pick"):
+            warnings.append("颠倒袋转正已勾选,但『跳过视觉吸取』也勾着 —— 不检测"
+                            "就判不出颠倒,不会转(两个开关只能开一个)")
+        elif a2n < 2:
+            warnings.append(f"颠倒袋转正已勾选,但 A2_place 只有 {a2n} 个路点 —— "
+                            "转 J7 发生在 A2 点1→点2 这一段,没有点2 就无处可转,"
+                            "颠倒袋会按原方向放下")
+        else:
+            warnings.append(
+                "颠倒袋转正已启用: 扫描到袋头朝下的袋,A2 点1→点2 段里只转 J7 "
+                f"{float(uf.get('j7_deg', -180.0)):+.0f}°(其余关节照示教走,"
+                "吸嘴位置不变),放完回 A1 时 J7 自动转回 —— 首次实跑请低速,"
+                "确认腕部相机甩到吸嘴另一侧后、以及袋两端扫过的范围内没有遮挡")
+            if not cc.get("enabled"):
+                warnings.append("颠倒袋转正已勾选,但本方案未启用裁剪编排 —— 不生效"
+                                "(经典流程的 A2 走笛卡尔重锚,带不了 180° 腕部自转;"
+                                "转正只在裁剪方案如流水线3 生效),颠倒袋按原方向放")
+            elif gate_on and (la.get("align") or {}).get("enabled", True):
+                warnings.append("颠倒袋转正 + 左臂 PBVS 对准同时启用: 转正后腕部"
+                                "相机甩到吸嘴另一侧,测不到码 —— 转正的那一摞到 "
+                                "A2 不做对准(按示教放),没转正的摞照常对准")
     # —— 启动误差跨臂共享(gate.share_startup,2026-12-01): 生效条件逐项提示 ——
     if (cfg.get("gate") or {}).get("share_startup"):
         if cfg["gate"].get("mode") != "startup":

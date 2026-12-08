@@ -188,6 +188,29 @@ def rpy_to_quat(rpy) -> list:
 # ===========================================================================
 # 检测 → 基座系点位
 # ===========================================================================
+# 袋头偏离画面上方 ≥ 此角 = "颠倒"(2026-12-07,流水线左臂 A2 颠倒袋转正用)。
+# 扫描位固定、料筐摆正时: 正立袋实测 +0.3~+1.8°、颠倒袋(头尾调了 180°)
+# 实测 −178.5~−179.0°(12-07 同一筐 12 袋),90° 两边余量都很大。
+# 注意这是"头尾颠倒"(同一面朝上、袋头朝下),不是 :7100 action 里的
+# flip(正面/反面) —— 反面朝上靠转 J7 转不回来。
+UPRIGHT_MIN_DEV_DEG = 90.0
+
+
+def bag_upside_down(row: dict, min_dev_deg: float = UPRIGHT_MIN_DEV_DEG):
+    """这一袋是否"颠倒"(袋头朝下 = 头尾调了 180°)。
+
+    行里的 head_dev_deg 来自 :7100(袋头→袋尾方向与画面上方的夹角,顺时针
+    为正;由 4 个印刷角点算出)。返回 True/False;没有关键点(朝向未知)返回
+    None —— 调用方按"不颠倒"处理,但不要声称它是正的。"""
+    dev = (row or {}).get("head_dev_deg")
+    if dev is None:
+        return None
+    try:
+        return abs(float(dev)) >= float(min_dev_deg)
+    except (TypeError, ValueError):
+        return None
+
+
 def bag_points(detections, T_base_ee, T_ee_cam, session,
                ghost_min_z_mm=200.0):
     """detections(:7100 原始) → 每袋 {p_cam 隐含, p_base, z_mm, ...}。
@@ -205,7 +228,12 @@ def bag_points(detections, T_base_ee, T_ee_cam, session,
         face = session.box_face_points(det.get("box") or [])
         row = {"index": i, "cls": det.get("cls"), "conf": det.get("conf"),
                "centroid": cen,
-               "action": det.get("action")}
+               "action": det.get("action"),
+               # 袋头朝向(2026-12-07): head_dev_deg = 袋头方向偏离画面上方的
+               # 角度(≈0 正立 / ≈±180 颠倒;None=无关键点),head_up = |dev|≤30°
+               # (:7100 的口径)。流水线左臂据此判"颠倒袋"(bag_upside_down)。
+               "head_dev_deg": det.get("head_dev_deg"),
+               "head_up": det.get("head_up")}
         if face is not None:
             p_cam = face["p_cam"]
             row["face_frac"] = face["frac"]

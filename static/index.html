@@ -768,6 +768,11 @@
           你只需示教 A1 / A2。每一步之间夹的自动动作,在下方动作列表里用虚线框逐个标出
           (随各开关变化,以那里为准)。
         </p>
+        <!-- 颠倒袋转正(2026-12-07): 左臂专属开关,按方案独立保存;右边的灰字现算当前 A2 示教的 J7 会怎么变 -->
+        <div class="row" style="margin:2px 0 8px;flex-wrap:wrap;gap:8px;align-items:center;border:1px dashed #456;border-radius:6px;padding:6px 10px;">
+          <label title="勾选=扫描时判出『袋头朝下』(头尾颠倒、同一面朝上)的袋后,吸取照常,A2 点1→点2 这一段里只把 J7 转 −180°(J7 负向)把它转正: J7 轴就是吸嘴轴,吸嘴位置不动、其余关节照示教走,不加点不单独停顿;放完回 A1 时 J7 随关节回放自动转回。只对检测到颠倒的袋生效。腕部相机会跟着甩到吸嘴另一侧(离吸嘴轴约 89mm)—— 首次实跑请低速,确认那一侧与袋两端扫过的范围内没有遮挡。按方案独立保存,改完对下次启动生效"><input type="checkbox" id="flUprightL" /> 颠倒袋自动转正(A2 点1→点2 只转 J7)</label>
+          <span class="muted" id="flUprightInfo"></span>
+        </div>
         <div id="flActsLeft"></div>
         <p class="muted" style="margin:6px 0 0;">左臂 PBVS 的启停/码参数/参考记录测试都在上方
           <b>「PBVS 参考(每臂一处)」</b>卡片。</p>
@@ -942,17 +947,19 @@
             <h3>定位与地图</h3>
             <button id="btnChRelocalize" class="primary">🔄 自动重定位</button>
             <label>方式
-              <select id="chRelocMode" title="旋转重定位 = 原地转动扫描找回位置(默认);静止重定位 = 原地不动,用当前激光重新匹配地图(周围空间不够转时用)">
-                <option value="rotate">原地旋转</option>
+              <select id="chRelocMode" title="静止重定位 = 车不动,用当前激光在范围内重新匹配地图(默认,本机实测可用);原地旋转 = 本机底盘固件实测不转,会一直等到超时,不建议">
                 <option value="still">静止不动</option>
+                <option value="rotate">原地旋转(本机不转)</option>
               </select></label>
+            <label title="可信区域:以机器人当前位置为中心的正方形,只在这个范围里重新找自己的位置。越小越快、也不会跳到远处长得像的地方;0 = 全图">范围 ±
+              <input id="chRelocArea" type="number" min="0" max="30" step="0.5" value="2" style="width:4em" /> m</label>
             <label>超时
-              <input id="chRelocTimeout" type="number" min="5" max="120" step="5" value="30" style="width:4em" title="超过这个时间还没找回定位,按失败结束" /> s</label>
+              <input id="chRelocTimeout" type="number" min="5" max="120" step="5" value="20" style="width:4em" title="底盘做不成重定位时不会自己结束,超过这个时间由网页替它取消" /> s</label>
             <div id="chRelocLine" style="margin:6px 0 8px;color:#9cf">自动重定位后在这里显示结果(成败、定位质量前后对比、位置修正量)</div>
             <button id="btnChMapSave">💾 保存地图(stcm)</button>
             <button id="btnChMapReload">📂 重载地图(stcm)</button>
             <button id="btnChMapMode">🗺 建图模式: 关</button>
-            <p class="hint">自动重定位 = 底盘自己找回定位(旋转会动车,先收好双臂);定位丢失/漂移时用。保存/重载操作设备内置 stcm(RoboStudio 建的图与禁止区域都存在里面),不影响手动 📍 重定位;建图模式开启后移动会持续更新地图(重扫场地图用,完成后记得保存 stcm)</p>
+            <p class="hint">自动重定位 = 车不动,在当前位置附近重新匹配地图来纠正位姿(定位漂移时用);底盘做不成时由网页在超时后取消。协作页可设「到站重定位」: 走到那一站会自动做一次,地图上的橙色虚线框就是它的可信区域;手动导航进到框里也会自动做。保存/重载操作设备内置 stcm(RoboStudio 建的图与禁止区域都存在里面),不影响手动 📍 重定位;建图模式开启后移动会持续更新地图(重扫场地图用,完成后记得保存 stcm)</p>
           </div>
           <div class="card">
             <h3>点位(星标)</h3>
@@ -1138,7 +1145,14 @@
               <label>朝向容差(°) <input id="tuArriveTolDeg" class="tu-lock" type="number" min="0.5" max="90" step="0.5" style="width:4em"></label>
               <label>偏差自动重走 <input id="tuArriveRetries" class="tu-lock" type="number" min="0" max="3" style="width:3em"> 次</label>
             </div>
+            <div class="row">
+              <label title="选一个站:每次走到这一站,行驶完先自动做一次重定位纠正位姿,再做到位校验。选「关」则不做">到站重定位
+                <select id="tuRelocStation" class="tu-lock"></select></label>
+              <label title="可信区域:以该站为中心的正方形,重定位只在这个范围里找位置(地图上的橙色虚线框)。0 = 全图(慢,且可能跳到远处长得像的地方)">可信区域 ±<input id="tuRelocHalf" class="tu-lock" type="number" min="0" max="10" step="0.5" style="width:4em"> m</label>
+              <label title="底盘做不成重定位时不会自己结束,超过这个时间由网页替它取消,并暂停协作">超时 <input id="tuRelocTimeout" class="tu-lock" type="number" min="5" max="120" step="5" style="width:4em"> s</label>
+            </div>
             <p class="tu-note">到位判定从严:导航动作<b>成功</b>且实测位置/朝向都在容差内才算到站;偏差先自动重走,仍超差就暂停(可「重新前往」或确认无误后「忽略偏差」),不会伸臂。</p>
+            <p class="tu-note"><b>到站重定位</b>:路线走到所选的站(如 0 号点)时,行驶完先做一次静止重定位(车不动,在以该站为中心的可信区域里重新匹配地图来纠偏),再做到位校验;没做成会暂停(可「重试本步」或「跳过重定位继续」)。在 🚗底盘页手动导航进到这个区域里也会自动做一次;进度和结果都显示在底盘页「定位与地图」里。</p>
           </div>
         </div>
       </div>
@@ -1146,6 +1160,6 @@
   </main>
 
   <div id="toast" class="toast"></div>
-  <script src="/static/app.js?v=20261203-uilayout"></script>
+  <script src="/static/app.js?v=20261207-upright"></script>
 </body>
 </html>

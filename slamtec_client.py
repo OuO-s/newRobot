@@ -39,6 +39,11 @@ def reloc_area(center, half_m: float) -> dict | None:
             "width": 2 * h, "height": 2 * h}
 
 
+# 重置定位状态之后到重试之间的等待: 底盘只在此后约 0.1~0.7s 内肯接受动作(2026-12-07 真机
+# 实测: reset 后 0s 发 → 仍被拒;0.2s / 0.5s 发 → 接受;1.0s 起又因"定位质量低"被拒)
+RELOC_RESET_DELAY_S = 0.3
+
+
 def action_finished(a: dict | None) -> bool:
     """Slamware 动作查询结果是否已结束。兼容 {state:{status}} 与扁平结构;
     status 可能是数字枚举(0 新建/1 执行/3 暂停/4 结束)也可能是不分大小写的英文串。"""
@@ -89,13 +94,17 @@ def relocalize_blocking(ch, *, half_m: float = 2.0, timeout_s: float = 20.0,
     超过 timeout_s 还没结束就替底盘取消 —— 做不成的重定位(区域框错 / 旋转模式)底盘
     会一直挂着,不按 max_recover_time 结束(2026-12-02 Hermes 5.2.1 实测挂了约 2 分钟;
     成功时静止重定位 0.7~2.5s 即返回)。只取消"当前动作仍是它"的情况。
+    底盘处于"定位质量低"报错状态时会把重定位动作以 unhealthy 直接拒掉:这时先
+    POST localization/status/:reset 再重试一次(2026-12-07 真机实测:reset 后同一动作
+    即被接受,位姿不变)。
 
     on_tick(info): 每拍回调(刷新界面)。它抛异常 = 中途放弃,先取消该动作再把异常抛出去。
-    返回 {ok, reason, timed_out, lost, seconds, action_id, state, stage, area,
-          pose_before, pose_after, quality_before, quality_after, shift_cm, dyaw_deg}。
+    返回 {ok, reason, timed_out, lost, preempted, seconds, action_id, state, stage, area,
+          pose_before, pose_after, quality_before, quality_after, shift_cm, dyaw_deg,
+          attempts, reset_done}。
     底盘通信错误(SlamtecError)直接抛出,抛出前同样先取消该动作。
     """
-    t0 = time.time()
+    t_start = time.time()
     pose0 = ch.get_pose()
     try:
         q0 = ch.get_localization_quality()
@@ -103,10 +112,10 @@ def relocalize_blocking(ch, *, half_m: float = 2.0, timeout_s: float = 20.0,
         q0 = None                                   # 老固件没有定位质量接口
     cx, cy = center if center is not None else (float(pose0["x"]), float(pose0["y"]))
     area = reloc_area((cx, cy), half_m)
-    aid = ch.relocalize(rotate, int(timeout_s * 1000), area)
-    out = {"ok": False, "reason": "", "timed_out": False, "lost": False,
-           "rotate": bool(rotate), "area": area, "action_id": aid,
-           "pose_before": pose0, "quality_before": q0}
+    out = {"ok": False, "reason": "", "timed_out": False, "lost": False, "preempted": False,
+           "rotate": bool(rotate), "area": area, "action_id": None,
+           "pose_before": pose0, "quality_before": q0,
+           "attempts": 0, "reset_done": False}
 
     def tick(a: dict) -> None:
         st = a.get("state")
@@ -116,33 +125,59 @@ def relocalize_blocking(ch, *, half_m: float = 2.0, timeout_s: float = 20.0,
         if on_tick is not None:
             on_tick(dict(out))
 
-    try:
-        while True:
-            time.sleep(poll_s)
-            try:
-                a = ch.get_action(aid)
-            except SlamtecError as e:
-                if "HTTP 404" in str(e):
-                    out["lost"] = True                 # 底盘查不到(重启过)
+    finished = False
+    while True:              # 最多两轮: 被判 unhealthy → 重置定位状态 → 重试一次
+        out["attempts"] += 1
+        t0 = time.time()
+        aid = ch.relocalize(rotate, int(timeout_s * 1000), area)
+        out.update(action_id=aid, state=None, stage="",
+                   timed_out=False, lost=False, preempted=False)
+        finished = False
+        try:
+            while True:
+                time.sleep(poll_s)
+                try:
+                    a = ch.get_action(aid)
+                except SlamtecError as e:
+                    if "HTTP 404" in str(e):
+                        out["lost"] = True                 # 底盘查不到(重启过)
+                        break
+                    raise
+                if not a:
+                    out["lost"] = True
                     break
-                raise
-            if not a:
-                out["lost"] = True
-                break
-            tick(a)
-            if action_finished(a):
-                break
-            if time.time() - t0 > timeout_s:
-                cur = ch.get_current_action()
-                if cur and cur.get("action_id") == aid:
-                    ch.cancel_action()
-                    out["timed_out"] = True
-                else:
-                    out["preempted"] = True            # 已被别的动作顶掉
-                break
-    except BaseException:
-        _cancel_if_current(ch, aid)
-        raise
+                tick(a)
+                if action_finished(a):
+                    finished = True
+                    break
+                if time.time() - t0 > timeout_s:
+                    cur = ch.get_current_action()
+                    if cur and cur.get("action_id") == aid:
+                        ch.cancel_action()
+                        out["timed_out"] = True
+                    else:
+                        out["preempted"] = True            # 已被别的动作顶掉 / 状态卡住
+                    break
+        except BaseException:
+            _cancel_if_current(ch, aid)
+            raise
+        st = out.get("state")
+        refused = (finished and isinstance(st, dict) and st.get("result") == -1
+                   and str(st.get("reason") or "").strip().lower() == "unhealthy")
+        if not refused or out["reset_done"]:
+            break
+        # 底盘报"定位质量低"时会把重定位动作以 unhealthy 直接拒掉(2026-12-07 真机实测:
+        # 0.3s 即返回失败)。POST localization/status/:reset 之后同一动作就被接受,但只有
+        # 约 0.1~0.7s 的窗口(见 RELOC_RESET_DELAY_S);reset 不改变位姿。只重试这一次。
+        reset = getattr(ch, "reset_localization_status", None)
+        if reset is None:
+            break
+        try:
+            reset()
+        except SlamtecError:
+            break
+        time.sleep(RELOC_RESET_DELAY_S)            # 等窗口期,太早太晚都会再被拒
+        out["reset_done"] = True
 
     try:
         pose1 = ch.get_pose()
@@ -153,7 +188,7 @@ def relocalize_blocking(ch, *, half_m: float = 2.0, timeout_s: float = 20.0,
     except SlamtecError:
         q1 = None
     out.update(pose_after=pose1, quality_after=q1,
-               seconds=round(time.time() - t0, 1))
+               seconds=round(time.time() - t_start, 1))
     try:
         out["shift_cm"] = round(math.hypot(pose1["x"] - pose0["x"],
                                            pose1["y"] - pose0["y"]) * 100, 1)
@@ -166,6 +201,12 @@ def relocalize_blocking(ch, *, half_m: float = 2.0, timeout_s: float = 20.0,
         out["reason"] = "底盘查不到该动作(底盘重启过),结果未知"
     elif out["timed_out"]:
         out["reason"] = f"超时: 底盘 {timeout_s:g}s 内没完成重定位,已取消"
+    elif out.get("preempted"):
+        # 没等到结束态:此时 state 里 result 是空的,不能当成"缺省=成功"
+        out["reason"] = (f"超时: 底盘 {timeout_s:g}s 内没完成重定位,且它已不是当前动作"
+                         "(被别的动作顶掉),未取消,结果未知")
+    elif not finished:
+        out["reason"] = "重定位动作没有正常结束,结果未知"
     elif verdict == "ok":
         out["ok"] = True
     elif verdict == "aborted":
@@ -173,7 +214,11 @@ def relocalize_blocking(ch, *, half_m: float = 2.0, timeout_s: float = 20.0,
     else:
         st = out.get("state") or {}
         why = st.get("reason") if isinstance(st, dict) else ""
-        out["reason"] = f"底盘判定失败({why or (st.get('result') if isinstance(st, dict) else '?')})"
+        if "unhealthy" in str(why).lower():
+            out["reason"] = ("底盘报定位状态异常(unhealthy),拒绝执行重定位"
+                             + ("(已重置定位状态后重试,仍被拒)" if out["reset_done"] else ""))
+        else:
+            out["reason"] = f"底盘判定失败({why or (st.get('result') if isinstance(st, dict) else '?')})"
     return out
 
 
@@ -214,6 +259,13 @@ class SlamtecChassis:
     def get_localization_quality(self) -> int:
         """定位质量 0~100,越大越好(固件不支持该接口时抛 SlamtecError)。"""
         return int(self._request("GET", "/api/core/slam/v1/localization/quality").json())
+
+    def reset_localization_status(self) -> bool:
+        """重置底盘定位状态(文档: POST localization/status/:reset「重置定位状态」)。
+        底盘报"定位质量低"(health: Low localization quality)时会把重定位动作以
+        unhealthy 拒掉,reset 之后才接受;实测不改变位姿。"""
+        return bool(self._request("POST", "/api/core/slam/v1/localization/status/:reset",
+                                  {}).json())
 
     # ------------------------------------------------------------------ 运动
     def move_to(self, x: float, y: float, yaw: float | None = None,

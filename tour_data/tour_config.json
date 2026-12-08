@@ -157,6 +157,9 @@
     "arrive_tol_deg": 5,
     "arrive_retries": 0,
     "pose_tol_deg": 1.5,
-    "pose_timeout_s": 60
+    "pose_timeout_s": 60,
+    "reloc_station": "000",
+    "reloc_half_m": 2.0,
+    "reloc_timeout_s": 20
   }
 }

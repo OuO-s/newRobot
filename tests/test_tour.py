@@ -264,17 +264,20 @@ class NoReadRobot:
 
 # ---------- 夹具 ----------
 def setup(name, route=None, settings=None, robot=None, ch=None, ff=None,
-          lift=None, poses=None):
-    """假件先由调用方配好再传入;这里给它们挂共享事件表并启动协作。"""
+          lift=None, poses=None, reloc=None):
+    """假件先由调用方配好再传入;这里给它们挂共享事件表并启动协作。
+    reloc = 假的到站重定位(TourDeps.relocalize),不给就是没接入。"""
     ev = []
     robot = robot if robot is not None else FakeRobot()
     ch = ch if ch is not None else FakeChassis()
     ff = ff if ff is not None else FakeFlow()
-    for fake in (robot, ch, ff):
-        fake.ev = ev
+    for fake in (robot, ch, ff, reloc):
+        if fake is not None:
+            fake.ev = ev
     deps = tour.TourDeps(robot=robot, ch=ch, flow=ff, start_flow=ff.begin,
                          flow_stop=ff.stop, active_flow=lambda: "测试方案",
-                         cancel_chassis=ch.cancel_action, lift_check=lift)
+                         cancel_chassis=ch.cancel_action, lift_check=lift,
+                         relocalize=reloc)
     r = tour.TourRunner(tmp / "logs" / name)
     base = json.loads(json.dumps(tour_store.DEFAULTS["settings"]))
     r.start(route if route is not None else ROUTE, {**base, **(settings or {})},
@@ -1040,6 +1043,140 @@ rd = tour_store.readiness({"stations": [stn("001", 2.9)], "poses": poses0,
                            "settings": {**S0, "flow_rounds": 2}})
 report("32h 轮次>0 时照旧要求到位姿态(行为不变)",
        rd["ok"] is False and len(rd["missing"]) == 2 and "到位姿态" in rd["missing"][0], rd)
+
+# 33. 到站重定位(12-07 上线): 行驶完先纠偏, 再做到位校验; 只在配置的那一站
+class FakeReloc:
+    """假的到站重定位(app.py 注入的那种签名): 记调用参数, 按 .plan 给结果。
+    plan 项: "ok" 成功 / "fail" 没做成 / "raise" 抛 SlamtecError /
+             ("block", evt) 一直等 evt(每拍调 on_tick, 用来测这一步中暂停)。"""
+    def __init__(self, plan=None):
+        self.plan, self.calls, self.ticks = list(plan or []), [], 0
+
+    def __call__(self, x, y, half, tmo, on_tick=None):
+        self.calls.append((round(x, 2), round(y, 2), half, tmo))
+        self.ev.append(("reloc", round(x, 2)))
+        kind = self.plan.pop(0) if self.plan else "ok"
+        if isinstance(kind, tuple) and kind[0] == "block":
+            while not kind[1].is_set():
+                self.ticks += 1
+                if on_tick:
+                    on_tick()
+                time.sleep(0.005)
+        elif on_tick:
+            on_tick()
+        if kind == "fail":
+            return {"ok": False, "reason": "超时: 底盘 20s 内没完成重定位,已取消"}
+        if kind == "raise":
+            raise SlamtecError("POST /api/core/motion/v1/actions HTTP 400")
+        return {"ok": True, "quality_before": 63, "quality_after": 67,
+                "shift_cm": 0.4, "dyaw_deg": 0.1, "seconds": 0.7}
+
+
+REL = {"reloc_station": "000"}
+t = setup("t33a", settings=REL, reloc=FakeReloc())
+st = finish(t)
+ev = canon(t.ev)
+drives = [i for i, e in enumerate(ev) if e[0] == "drive"]
+report("33a 配置 000 站: 每次走到 000(路线里出现两次)都重定位, 参数=站点坐标 ±2m/20s",
+       st["state"] == "done" and t.deps.relocalize.calls == [(0.0, -7.5, 2.0, 20)] * 2,
+       f"calls={t.deps.relocalize.calls} state={st['state']}")
+report("33b 顺序: 重定位紧跟在开到 000 的行驶之后; 开到别的站(001/002)不重定位",
+       all(ev[i + 1][:2] == ("reloc", 0.0) for i in drives if ev[i][1] == 0.0)
+       and all(ev[i + 1][0] != "reloc" for i in drives if ev[i][1] != 0.0)
+       and count(ev, "reloc") == 2, f"ev={ev}")
+report("33c 日志写明可信区域与纠偏结果",
+       any("到站重定位: 可信区域 「000」±2m" in ln for ln in st["log"])
+       and any("重定位成功: 质量 63→67,修正 0.4cm/0.1°" in ln for ln in st["log"]))
+rows = list(csv.reader(open(t.r._log_path, encoding="utf-8-sig")))
+report("33d CSV 每次重定位一行(阶段=重定位, 结果=完成)",
+       sum(1 for r in rows if len(r) > 9 and r[4] == "重定位" and r[8] == "完成") == 2,
+       t.r._log_path)
+
+t = setup("t33e", reloc=FakeReloc())
+st = finish(t)
+report("33e 没配置站名(默认空): 一次都不重定位, 时序与以前一致",
+       st["state"] == "done" and t.deps.relocalize.calls == [], st["state"])
+t = setup("t33f", settings={"reloc_station": "999"}, reloc=FakeReloc())
+st = finish(t)
+report("33f 配置的站不在路线里: 不重定位(启动前置检查会给出警告)",
+       st["state"] == "done" and t.deps.relocalize.calls == [], st["state"])
+t = setup("t33g", settings={**REL, "reloc_half_m": 0, "reloc_timeout_s": 7},
+          reloc=FakeReloc())
+st = finish(t)
+report("33g 可信区域 0 = 全图; 自定义超时原样传给重定位",
+       st["state"] == "done" and t.deps.relocalize.calls[0][:2] == (0.0, -7.5)
+       and t.deps.relocalize.calls[0][2:] == (0.0, 7)
+       and any("可信区域 全图,超时 7s" in ln for ln in st["log"]), t.deps.relocalize.calls)
+
+rc = FakeReloc(plan=["fail"])
+t = setup("t33h", settings=REL, reloc=rc)
+st = finish(t)
+report("33h 重定位没做成 → 暂停在「重定位」步, 可选 重试/跳过重定位/终止",
+       st["state"] == "paused" and st["paused_step"] == "relocalize"
+       and st["resume_actions"] == ["retry", "skip_reloc", "terminate"]
+       and "到站重定位没做成: 超时" in st["paused_reason"], st)
+report("33i 暂停在重定位步: 双臂已收好 → 允许人工挪底盘、不许动臂",
+       t.r.chassis_manual_ok and t.r.arm_manual_blocked)
+t.r.resume("retry")
+st = finish(t)
+report("33j 「重试本步」→ 再做一次重定位, 成功后继续跑完(终点 000 再做一次, 共 3 次调用)",
+       st["state"] == "done" and len(rc.calls) == 3
+       and st["step_marks"]["relocalize"] == "done", (st["state"], rc.calls))
+
+rc = FakeReloc(plan=["fail"])
+t = setup("t33k", settings=REL, reloc=rc)
+finish(t)
+t.r.resume("skip_reloc")
+st = finish(t)
+ev = canon(t.ev)
+report("33k 「跳过重定位继续」→ 本站不再重定位, 照做到位校验并跑完(终点 000 照做, 共 2 次调用)",
+       st["state"] == "done" and len(rc.calls) == 2
+       and any("跳过重定位继续" in ln for ln in st["log"]), (st["state"], rc.calls))
+
+rc = FakeReloc(plan=["raise"])
+t = setup("t33l", settings=REL, reloc=rc)
+st = finish(t)
+report("33l 重定位时底盘通信错误 → 暂停并说明原因",
+       st["state"] == "paused" and st["paused_step"] == "relocalize"
+       and "重定位时底盘通信错误" in st["paused_reason"], st["paused_reason"])
+t.r.terminate("x")
+finish(t)
+
+gate = threading.Event()
+rc = FakeReloc(plan=[("block", gate)])
+t = setup("t33m", settings=REL, reloc=rc)
+assert wait_for(lambda: t.r.status()["step"] == "relocalize" and rc.calls, 5.0), \
+    "没进入重定位步"
+t.r.pause("x")
+st = finish(t)
+report("33m 重定位进行中人工 ⏸ → 这一暂停请求被消费, 停在「重定位」步",
+       st["state"] == "paused" and st["paused_step"] == "relocalize", st)
+gate.set()
+t.r.terminate("x")
+finish(t)
+
+t = setup("t33n", settings=REL)
+st = finish(t)
+report("33n 配了重定位但运行环境没接入(app.py 没装配)→ 明确报错暂停, 不悄悄跳过",
+       st["state"] == "paused" and "运行环境没接入重定位" in st["paused_reason"],
+       st["paused_reason"])
+t.r.terminate("x")
+finish(t)
+
+report("33o 常量: 步骤/中文名/收臂步/恢复动作都登记了重定位",
+       "relocalize" in tour.STEPS and tour.STEPS[tour.STEPS.index("drive") + 1] == "relocalize"
+       and tour.STEP_CN["relocalize"] == "重定位" and "relocalize" in tour.STOWED_STEPS
+       and "skip_reloc" in tour.ACTIONS and tour.ACTIONS_CN["skip_reloc"] == "跳过重定位继续"
+       and tour.ACT_RELOC == ("retry", "skip_reloc", "terminate"))
+s33 = tour_store.update_config({"settings": {"reloc_station": " 000 ", "reloc_half_m": 3.5,
+                                              "reloc_timeout_s": 9}})["settings"]
+report("33p 设置项: 站名/半边长/超时可存可读, 非法值拒绝",
+       {"reloc_station", "reloc_half_m", "reloc_timeout_s"} <= set(tour_store.DEFAULTS["settings"])
+       and (s33["reloc_station"], s33["reloc_half_m"], s33["reloc_timeout_s"]) == ("000", 3.5, 9)
+       and _raises(lambda: tour_store.update_config({"settings": {"reloc_station": 5}})) != ""
+       and _raises(lambda: tour_store.update_config({"settings": {"reloc_half_m": 11}})) != ""
+       and _raises(lambda: tour_store.update_config({"settings": {"reloc_timeout_s": 2}})) != ""
+       and tour_store.update_config({"settings": {"reloc_station": ""}})["settings"]["reloc_station"] == "")
 
 tour.POLL_S, tour.FLOW_POLL_S, tour.SETTLE_S = _OLD_TIMING
 n_ok = sum(1 for _, ok in RESULTS if ok)

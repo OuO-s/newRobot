@@ -294,8 +294,13 @@ def handle_request(req: dict) -> dict:
             q4[k] = (R[k, i] + R[i, k]) / (2.0 * t)
             x, y, z = q4
             w = (R[k, j] - R[j, k]) / (2.0 * t)
+        # 关节限位(度,2026-12-07)一并带出: 调用方要校验"自己拼的关节角"
+        # (如 flow 颠倒袋转正只给 J7 减 180°,不走直线规划护栏)时,
+        # 与规划用的是同一份 URDF 限位。老调用方只读 pos_m/quat,不受影响。
         return {"ok": True, "pos_m": [float(v) for v in T_cur[:3, 3]],
-                "quat": [float(v) for v in (x, y, z, w)], "frame": "urdf"}
+                "quat": [float(v) for v in (x, y, z, w)], "frame": "urdf",
+                "joint_lower_deg": [float(v) for v in (kin.joint_lower or [])],
+                "joint_upper_deg": [float(v) for v in (kin.joint_upper or [])]}
 
     T_target = T_cur.copy()
     if op == "translate":

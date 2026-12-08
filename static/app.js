@@ -112,8 +112,8 @@ const API = {
   chCancel:      () => post('/api/chassis/cancel', {}),
   chJoystick:    (dir, dur) => post('/api/chassis/joystick', { direction: dir, duration_ms: dur }),
   chSetPose:     (x, y, yaw) => post('/api/chassis/set_pose', { x, y, yaw }),
-  chRelocalize:  (rotate, timeout_s) => post('/api/chassis/relocalize', { rotate, timeout_s }),
-  chLocStatus:   () => fetch('/api/chassis/loc_status').then(r => {
+  chRelocalize:  (rotate, timeout_s, area_half_m) => post('/api/chassis/relocalize', { rotate, timeout_s, area_half_m }),
+  chRelocStatus: () => fetch('/api/chassis/relocalize/status').then(r => {
     if (!r.ok) return r.json().then(d => { throw new Error(d.detail || r.statusText); });
     return r.json();
   }),
@@ -1314,6 +1314,14 @@ function pkRenderRows(rows) {
     const bad = row.reachable === false;
     const state = row.reachable === true ? '✓'
       : (bad ? `<span style="color:#e05a4a" title="${row.precheck_note || ''}">⚠ 预检不可达</span>` : '—');
+    // 颠倒(袋头朝下,2026-12-07): 与后端 pick_flow.bag_upside_down 同一口径
+    // (袋头偏离画面上方 ≥90°;正立袋≈0°、颠倒袋≈±180°)。吸取页只标出来,不转;
+    // 流水线勾了左臂『颠倒袋自动转正』才会转
+    const dev = row.head_dev_deg;
+    const upside = typeof dev === 'number' && Math.abs(dev) >= 90;
+    const upTxt = upside
+      ? ` <span style="color:#e8b04a;font-weight:600" title="袋头朝下(偏离画面上方 ${dev.toFixed(1)}°)= 头尾颠倒。吸取页只标不转;流水线勾了左臂『颠倒袋自动转正』时,这袋在 A2 点1→点2 段里只转 J7 转正">⚠ 颠倒</span>`
+      : '';
     // 整箱标号: L层-位(位号按满层位置固定,右端=1);顺位 1 = 下一个该吸的袋
     const label = row.label || (`L${row.layer}-${row.slot ?? row.order}`);
     const next = row.order === 1;
@@ -1323,7 +1331,7 @@ function pkRenderRows(rows) {
       `<td>${row.slot ?? '-'}</td><td><b>${label}</b></td><td>${row.cls}</td>` +
       `<td>${(row.conf ?? 0).toFixed(2)}</td><td>${row.z_mm ?? '-'}</td>` +
       `<td>(${mm[0]}, ${mm[1]}, ${mm[2]})</td>` +
-      `<td class="pk-state">${state}</td>` +
+      `<td class="pk-state">${state}${upTxt}</td>` +
       `<td class="action">` +
       `<button class="pk-dry" data-n="${row.order}">干跑</button> ` +
       `<button class="pk-go primary" data-n="${row.order}">吸取</button></td>`;
@@ -1654,93 +1662,71 @@ document.getElementById('btnChCancel').addEventListener('click', async () => {
   catch (e) { toast('取消失败: ' + e.message, 'error'); }
 });
 document.getElementById('btnChRefreshMap').addEventListener('click', () => refreshMap(true));
-// ---- 自动重定位(RecoverLocalizationAction):下发后轮询动作到结束,回显效果 ----
-// 2026-12-02 修复:此前下发的是 ManualRelocalizationAction —— 按 docs.slamtec.com
-// 那是"被人推着走的同时找回定位"的推车重定位,机器人自己不会动,所以按下去毫无反应。
-let chRelocBusy = false;
-function chRelocDone(st) {                 // 与后端 tour._status_done 同口径
-  if (typeof st === 'number') return st >= 4;       // 0 新建/1 执行/3 暂停/4 结束
-  if (typeof st === 'string') return !/(run|work|wait|new|start|pend|paus|busy)/i.test(st);
-  return false;
-}
-function chRelocDelta(p0, p1) {            // 重定位前后位姿差 = 这次修正了多少
-  if (!p0 || !p1 || !isFinite(p0.x) || !isFinite(p1.x)) return '';
-  const cm = Math.hypot(p1.x - p0.x, p1.y - p0.y) * 100;
-  let dy = ((p1.yaw - p0.yaw) * 180 / Math.PI % 360 + 540) % 360 - 180;
-  return ` · 位置修正 ${cm.toFixed(1)}cm / ${Math.abs(dy).toFixed(1)}°`;
-}
-async function chRelocWatch(r) {
-  const btn = document.getElementById('btnChRelocalize');
-  const line = document.getElementById('chRelocLine');
-  const t0 = Date.now();
-  const sec = () => ((Date.now() - t0) / 1000).toFixed(1) + 's';
-  const label = btn.textContent;
-  let fin = null, lost = false;
-  chRelocBusy = true;
-  btn.disabled = true;
-  btn.textContent = '⏳ 重定位中…';
-  try {
-    // 固件到 max_recover_time 才以失败结束动作,这里再留 15s 余量
-    while ((Date.now() - t0) / 1000 < r.timeout_s + 15) {
-      await new Promise(res => setTimeout(res, 500));
-      let d;
-      try { d = await API.chActionGet(r.action_id); } catch { continue; }
-      const a = d && d.action;
-      if (!a) { lost = true; break; }       // 底盘查无此动作(重启/被顶掉后清理)
-      if (chRelocDone(a.state ? a.state.status : a.status)) { fin = a.state || a; break; }
-      line.textContent = `⏳ 重定位进行中 ${sec()}${a.stage ? ' · ' + a.stage : ''}(要停请点 ⏹ 取消动作)`;
-    }
-  } finally {
-    chRelocBusy = false;
-    btn.disabled = false;
-    btn.textContent = label;
-  }
-  // 效果 = 重定位前(下发时快照) vs 现在(直查底盘)
-  let after = null;
-  try { after = await API.chLocStatus(); } catch {}
-  const q0 = r.quality_before, q1 = after ? after.quality : null;
+// ---- 自动重定位(RecoverLocalizationAction,12-02):🔄 按钮 + 进度/结果回显 ----
+// 真机实测(Hermes 5.2.1):静止重定位(车不动)在当前位置 ±2m 的"可信区域"里 0.7s 成功;
+// "原地旋转"本机固件不转、动作一直挂着;做不成时底盘也不按超时结束 → 后端
+// slamtec_client.relocalize_blocking 到时替它取消。所以这里只负责下发,进度/结果统一由
+// 底盘页 1s 轮询 /api/chassis/relocalize/status 渲染 —— 手动按钮、协作到站、导航到达
+// 重定位站都走这一条。(更早之前下发的 ManualRelocalizationAction 是要人推车的
+// "推车重定位",按了不动是对的,已不再用。)底盘报"定位质量低"时会把这个动作以
+// unhealthy 拒掉(12-07 真机实测),后端会先重置定位状态再重试一次,成功时结果里带 reset_done。
+let chRelocSeen = '';          // 已回显过的那一次(t0):进行中/结果各只处理一次
+function chRelocResultText(s) {
+  const sec = `${s.seconds ?? '?'}s`;
+  const q0 = s.quality_before, q1 = s.quality_after;
   const quality = (q0 == null && q1 == null) ? '' : ` · 定位质量 ${q0 ?? '?'}→${q1 ?? '?'}(0~100)`;
-  const moved = chRelocDelta(r.pose_before, after && after.pose);
-  if (fin) {
-    // 与后端 tour._result_ok 同口径:0/缺省/success 算成功,-2 或 aborted/cancelled 算取消,其余失败
-    const raw = fin.result, low = String(raw ?? '').toLowerCase();
-    const num = (raw == null || raw === '') ? NaN : Number(raw);
-    const reason = fin.reason ? '(' + fin.reason + ')' : '';
-    const bad = /fail|abort|cancel|error|time/.test(low);
-    const ok = num === 0 || isNaN(num) && !bad;      // NaN:缺省 或 英文状态串
-    const aborted = num === -2 || /abort|cancel/.test(low);
-    if (ok) {
-      line.textContent = `✅ 重定位成功 · 用时 ${sec()}${quality}${moved}`;
-      toast('重定位成功', 'success');
-    } else if (aborted) {
-      line.textContent = `⏹ 重定位已取消(或被新动作顶掉) · ${sec()}${quality}${moved}`;
-      toast('重定位已取消', 'info');
-    } else {
-      line.textContent = `❌ 重定位失败${reason} · 用时 ${sec()}${quality}${moved}`;
-      toast('重定位失败' + reason, 'error');
-    }
-  } else {
-    const why = lost ? '底盘已查不到该动作(底盘重启或被新动作顶掉)'
-                     : `超时 ${r.timeout_s + 15}s 动作仍未结束`;
-    line.textContent = `⚠ 重定位结果未知:${why}${quality}${moved}`;
-    toast('重定位结果未知', 'info');
+  const moved = (s.shift_cm == null || s.dyaw_deg == null) ? ''
+    : ` · 位置修正 ${s.shift_cm}cm / ${s.dyaw_deg}°`;
+  const from = (s.source && s.source !== '手动') ? `[${s.source}] ` : '';
+  const reason = String(s.reason || '');
+  const retried = s.reset_done ? '(底盘先报定位异常,重置定位状态后重试才成功)' : '';
+  if (s.running) {
+    const late = (s.timeout_s != null && s.seconds > s.timeout_s + 60) ? ' ⚠ 已超出预期时长,状态可能已失效' : '';
+    return `⏳ ${from}自动重定位进行中 ${sec}${s.stage ? ' · ' + s.stage : ''}${late}(要停请点 ⏹ 取消动作)`;
   }
+  if (s.ok) return { text: `✅ ${from}重定位成功 · 用时 ${sec}${quality}${moved}${retried}`, toast: ['重定位成功', 'success'] };
+  if (s.timed_out) return { text: `⏱ ${from}重定位超时: 底盘 ${s.timeout_s}s 内没完成,已取消 —— 当前位置附近在地图里匹配不上(车不在可信区域里,或周围环境和地图差太远);确认车的实际位置后用 📍 手动重定位`, toast: ['重定位超时,已取消', 'error'] };
+  if (s.lost) return { text: `⚠ ${from}底盘查不到该动作(底盘重启过),结果未知`, toast: ['重定位结果未知', 'info'] };
+  if (/协作已暂停\/终止/.test(reason)) return { text: `⏸ ${from}协作暂停/终止,重定位随之取消 · ${sec}`, toast: ['重定位已随协作暂停取消', 'info'] };
+  if (/取消/.test(reason)) return { text: `⏹ ${from}重定位已取消 · ${sec}${quality}${moved}`, toast: ['重定位已取消', 'info'] };
+  return { text: `❌ ${from}重定位失败: ${reason || '未知原因'} · ${sec}${quality}${moved}`, toast: ['重定位失败', 'error'] };
+}
+function renderRelocStatus(s) {
+  if (!s || (s.action_id == null && !s.running && s.source == null)) return;   // 还没发起过
+  const line = document.getElementById('chRelocLine');
+  document.getElementById('btnChRelocalize').disabled = !!s.running;
+  if (s.running) {
+    line.textContent = chRelocResultText(s);
+    chRelocSeen = `run:${s.t0}`;                 // 这一次的"结果"还没回显过
+    return;
+  }
+  const key = `done:${s.t0}`;
+  if (chRelocSeen === key) return;               // 每个结果只回显一次
+  chRelocSeen = key;
+  const r = chRelocResultText(s);
+  line.textContent = r.text;
+  // 刚结束的才弹提示;打开页面/重连时回显的是旧结果,只更新文字不打扰
+  const fresh = s.t0 != null && Math.abs(Date.now() / 1000 - (s.t0 + (s.seconds || 0))) < 60;
+  if (fresh) toast(r.toast[0], r.toast[1]);
 }
 document.getElementById('btnChRelocalize').addEventListener('click', async () => {
   const line = document.getElementById('chRelocLine');
-  if (chRelocBusy) { toast('重定位进行中,要停请点 ⏹ 取消动作', 'info'); return; }
   if (!$chStatus.classList.contains('on')) { toast('底盘未连接', 'error'); return; }
   if (patrolRunning) { toast('巡逻运行中,请先停止巡逻再重定位', 'error'); return; }
-  const rotate = document.getElementById('chRelocMode').value !== 'still';
-  const timeoutS = Math.max(5, Math.min(120, +document.getElementById('chRelocTimeout').value || 30));
-  const what = rotate ? '机器人将原地旋转扫描,重新找回自己在地图里的位置'
-                      : '机器人原地不动,用当前激光重新匹配地图';
-  if (!confirm(`自动重定位(超时 ${timeoutS}s):${what}。\n请确认双臂已收好、周围留有旋转空间。确认执行?`)) return;
-  let r;
-  try { r = await API.chRelocalize(rotate, timeoutS); }
-  catch (e) { line.textContent = '❌ 下发失败: ' + e.message; toast('自动重定位失败: ' + e.message, 'error'); return; }
-  toast('已下发自动重定位', 'success');
-  await chRelocWatch(r);
+  const rotate = document.getElementById('chRelocMode').value === 'rotate';
+  const half = Math.max(0, Math.min(30, +document.getElementById('chRelocArea').value || 0));
+  const timeoutS = Math.max(5, Math.min(120, +document.getElementById('chRelocTimeout').value || 20));
+  const what = rotate ? '机器人将原地旋转(本机底盘实测不转,会一直等到超时)' : '机器人原地不动,用当前激光重新匹配地图';
+  const where = half > 0 ? `当前位置 ±${half}m` : '全图';
+  if (!confirm(`自动重定位(${where},超时 ${timeoutS}s):${what}。确认执行?`)) return;
+  try {
+    await API.chRelocalize(rotate, timeoutS, half);
+    line.textContent = '⏳ 已下发自动重定位,等待底盘…';
+    toast('已下发自动重定位', 'success');
+  } catch (e) {
+    line.textContent = '❌ 下发失败: ' + e.message;
+    toast('自动重定位失败: ' + e.message, 'error');
+  }
 });
 document.getElementById('btnChMapSave').addEventListener('click', async () => {
   if (!$chStatus.classList.contains('on')) { toast('底盘未连接', 'error'); return; }
@@ -2053,6 +2039,25 @@ function chWorldToPx(wx, wy) {
 // 底盘工件层:禁行带(红) / 虚拟轨道(青) / 点位标注 — 数据来自 /api/chassis/artifacts
 function drawChassisArtifacts(ctx) {
   if (!chArtifacts) return;
+  // 到站重定位的可信区域(橙色虚线框):协作页「到站重定位」选的那一站周围
+  const rz = chArtifacts.reloc_zone;
+  if (rz && rz.width) {
+    const [ax, ay] = chWorldToPx(rz.x, rz.y);
+    const [bx, by] = chWorldToPx(rz.x + rz.width, rz.y + rz.height);
+    const x = Math.min(ax, bx), y = Math.min(ay, by), w = Math.abs(bx - ax), h = Math.abs(by - ay);
+    ctx.save();
+    ctx.setLineDash([6, 4]);
+    ctx.strokeStyle = 'rgba(255,152,48,0.95)';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(x, y, w, h);
+    ctx.setLineDash([]);
+    ctx.fillStyle = 'rgba(255,152,48,0.10)';
+    ctx.fillRect(x, y, w, h);
+    ctx.font = '11px sans-serif';
+    ctx.fillStyle = '#ff9830';
+    ctx.fillText(`重定位区 ${rz.name} ±${rz.half_m}m`, x + 4, y + 13);
+    ctx.restore();
+  }
   // 禁行带(带状:中轴 start→end + half_width)
   for (const z of (chArtifacts.forbidden || [])) {
     const a = z.area; if (!a || !a.start || !a.end) continue;
@@ -2227,7 +2232,7 @@ async function refreshMap(force = false) {
 }
 
 let chPoisList = [];
-let chArtifacts = null;   // {tracks, forbidden, pois} 底盘工件(RoboStudio 导入)
+let chArtifacts = null;   // {tracks, forbidden, pois, reloc_zone} 底盘工件(RoboStudio 导入)+ 重定位可信区域
 let chDocksList = [];
 function renderPoiList() {
   const box = document.getElementById('poiList');
@@ -2507,6 +2512,8 @@ function startChassisLoop() {
       document.getElementById('actionLine').textContent =
         `${name} ${ACTION_STATUS[st] ?? st ?? ''}`;
     }).catch(() => {});
+    // 自动重定位的进度/结果(1s):🔄 按钮、协作到站、导航到达重定位站都显示在「定位与地图」那一行
+    API.chRelocStatus().then(renderRelocStatus).catch(() => {});
     // 巡逻状态(2s;结束后 renderPatrolStatus 内会刷新日志列表)
     if (chSlowTick % 2 === 0)
       API.chPatrolStatus().then(renderPatrolStatus).catch(() => {});
@@ -2631,6 +2638,7 @@ function flRender(r) {
   const la = r.config.arms.armleft.align, ra = r.config.arms.armright;
   document.getElementById('flEnL').checked = la.enabled !== false;
   document.getElementById('flSkipPickL').checked = !!r.config.arms.armleft.skip_pick;
+  flUprightRender(r.config);
   document.getElementById('flEnR1').checked = ra.align.enabled !== false;
   document.getElementById('flEnR2').checked = ra.align2.enabled !== false;
   document.getElementById('flLMkType').value = la.marker.type;
@@ -2993,6 +3001,59 @@ function flRoundStartBox(r) {
   return flAutoBox('#6da8d4', '🔁 轮首(自动 · 每轮一遍,标"仅首轮"的只跑第一次)', lines);
 }
 
+// ---- 颠倒袋转正(arms.armleft.upright_fix,2026-12-07;左臂卡顶部的复选框) ----
+// 开关回填 + 灰字现算: 按已保存的 A2 示教,转正时点2 的 J7 会变成多少
+// (J7 轴=吸嘴轴: 只改这一个关节,吸嘴位置不动)。限位由后端启动自检把关,这里只显示数值。
+function flUprightRender(cfg) {
+  const el = document.getElementById('flUprightL');
+  if (!el) return;
+  const L = (cfg && cfg.arms && cfg.arms.armleft) || {};
+  const u = L.upright_fix || {};
+  el.checked = !!u.enabled;
+  const fix = +u.j7_deg || -180;
+  const fixTxt = (fix > 0 ? '+' : '') + fix.toFixed(0);
+  const wps = (((L.actions || {}).A2_place || {}).waypoints) || [];
+  const info = document.getElementById('flUprightInfo');
+  if (!info) return;
+  // 非裁剪方案: 经典流程的 A2 走笛卡尔重锚,带不了 180° 腕部自转 —— 勾了也不转(后端同判)
+  const head = !flCutterOn(cfg)
+    ? (u.enabled
+      ? '本方案未启用裁剪编排 —— 转正不生效(只在流水线3 这类裁剪方案里转)。'
+      : '转正只在裁剪方案(流水线3)生效;本方案未启用裁剪编排。')
+    : '';
+  let tail;
+  if (wps.length < 2) {
+    tail = `A2 现 ${wps.length} 个路点: 转 J7 发生在点1→点2 这一段,没有点2 就无处可转`;
+  } else {
+    const j7 = wps.map(w => (w.joints_deg || [])[6]);
+    tail = (typeof j7[0] !== 'number' || typeof j7[1] !== 'number')
+      ? 'A2 路点里读不到 J7(关节角不是 7 个?)—— 转正前请重新示教 A2'
+      : `按当前 A2 示教: 点1 J7 ${j7[0].toFixed(1)}° → 点2 J7 ${j7[1].toFixed(1)}°` +
+        `;转正的袋在点1→点2 这一段里转 ${fixTxt}°,点2 变 ${(j7[1] + fix).toFixed(1)}°` +
+        (wps.length > 2 ? `(点3 起同为 ${fixTxt}°)` : '') +
+        ';放完回 A1 的关节回放把 J7 转回示教值';
+  }
+  info.textContent = head + tail;
+}
+
+// 左臂 · A2 动作本身(不是独立步骤): 颠倒袋转正的标注 —— 勾了才显示,按已保存配置现算
+function flUprightNote(r) {
+  const L = (r.config.arms || {}).armleft || {};
+  const u = L.upright_fix || {};
+  if (!u.enabled) return null;
+  if (!flCutterOn(r.config))
+    return flNote('🔁 颠倒袋转正: 已勾选,但本方案未启用裁剪编排 —— 不生效(只在流水线3 这类裁剪方案里转;经典流程的 A2 是笛卡尔重锚,带不了 180° 腕部自转)');
+  if (L.skip_pick)
+    return flNote('🔁 颠倒袋转正: 已勾选,但『跳过视觉吸取』也勾着 —— 不检测就判不出颠倒,不会转');
+  const n = ((((L.actions || {}).A2_place || {}).waypoints) || []).length;
+  if (n < 2)
+    return flNote(`🔁 颠倒袋转正: 已勾选,但 A2 只有 ${n} 个路点(转 J7 发生在点1→点2 这一段)—— 不会转`);
+  const fix = +u.j7_deg || -180;
+  const fixTxt = (fix > 0 ? '+' : '') + fix.toFixed(0);
+  return flNote('🔁 颠倒袋转正(自动 · 只对扫描时判出『袋头朝下』的袋生效): A2 点1→点2 这一段里只转 J7 ' +
+    `${fixTxt}°(吸嘴位置不动,其余关节照示教走,不加点不单独停顿);放完回 A1 的路上 J7 自动转回`);
+}
+
 // 左臂 · A1 之后: 视觉吸取(_pick_or_skip —— 夹在 A1 与 A2 之间,每轮 2 次)
 function flPickBox(r) {
   if (r.config.arms.armleft.skip_pick) {
@@ -3064,6 +3125,7 @@ function flAppendAfter(el, arm, name, r, seps) {
       if (!(cfg.safety || {}).center_serialize)
         put(flNote('⏳ 等 EMPTY(自动): 右臂把上一件中间件取走后,才播 A2'));
     } else if (arm === 'armleft' && name === 'A2_place') {
+      put(flUprightNote(r));                 // 颠倒袋转正(勾了才显示): 发生在 A2 点1→点2 段里
       put(flNote('📨 置 FILLED(自动): 通知右臂来取料,左臂接着进下一轮'));
     } else {
       put(sep);
@@ -3076,6 +3138,7 @@ function flAppendAfter(el, arm, name, r, seps) {
       put(flPickBox(r));                     // 视觉吸取夹在 A1 与 A2 之间
       put(flGripLine(r, arm, name));         // A1 插槽在吸取之后才执行
     } else if (name === 'A2_place') {
+      put(flUprightNote(r));                 // 颠倒袋转正(勾了才显示): 发生在 A2 点1→点2 段里
       put(flWaitPushBox(r));
       put(sep);                              // 闸门夹在"等完推杆"与"断真空"之间
       put(flPlaceBox(r));
@@ -3394,6 +3457,18 @@ document.getElementById('flSkipPickL').addEventListener('change', async (e) => {
   try {
     await API.flConfigSet({ armleft: { skip_pick: el.checked } });
     toast(`左臂视觉吸取已${el.checked ? '跳过(A1 到位后直接去 A2,仅用于测 PBVS/放料位)' : '恢复'}`, 'success');
+    flRefresh();
+  } catch (err) { el.checked = !el.checked; toast(err.message, 'error'); }
+});
+
+// 左臂颠倒袋自动转正(只影响下一次启动的流水线;立即保存)
+document.getElementById('flUprightL').addEventListener('change', async (e) => {
+  const el = e.target;
+  try {
+    await API.flConfigSet({ armleft: { upright_fix: { enabled: el.checked } } });
+    toast(el.checked
+      ? '颠倒袋自动转正已启用: 检测到袋头朝下的袋,A2 点1→点2 段里只转 J7 −180°(首次实跑请低速)'
+      : '颠倒袋自动转正已关闭', 'success');
     flRefresh();
   } catch (err) { el.checked = !el.checked; toast(err.message, 'error'); }
 });
@@ -3762,10 +3837,17 @@ flPoll();      // 页面加载即拉一次(可能上次流水线还在跑)
 // ===== 底盘流水线协作(底盘到站 → 双臂到位姿态 → 流水线 → 双臂离开姿态 → 下一站) =====
 // 后端: tour.py(编排器) / tour_store.py(配置) / app.py 的 /api/tour/*;编排与互锁都在后端,
 // 浏览器关掉也继续跑。这里只做: 状态轮询渲染、路线/姿态/设置编辑、暂停点上的恢复按钮。
-const TU_STEPS = [['depart_pose', '出发姿态'], ['drive', '行驶'], ['arrive_check', '到位校验'],
-                  ['arrive_pose', '到位姿态'], ['flow', '流水线'], ['leave_pose', '离开姿态']];
-const TU_STEP_CN = { depart_pose: '出发姿态', drive: '行驶', arrive_check: '到位校验',
-                     arrive_pose: '到位姿态', flow: '流水线', leave_pose: '离开姿态' };
+const TU_STEPS = [['depart_pose', '出发姿态'], ['drive', '行驶'], ['relocalize', '重定位'],
+                  ['arrive_check', '到位校验'], ['arrive_pose', '到位姿态'], ['flow', '流水线'],
+                  ['leave_pose', '离开姿态']];
+const TU_STEP_CN = { depart_pose: '出发姿态', drive: '行驶', relocalize: '重定位',
+                     arrive_check: '到位校验', arrive_pose: '到位姿态', flow: '流水线',
+                     leave_pose: '离开姿态' };
+// 步进条:没设「到站重定位」时不显示"重定位"这一格(它只在配置的那一站才执行)
+function tuSteps() {
+  const on = !!(tuCfg && tuCfg.settings && tuCfg.settings.reloc_station);
+  return on ? TU_STEPS : TU_STEPS.filter(([k]) => k !== 'relocalize');
+}
 const TU_STATE = { idle: '未运行', running: '运行中', paused: '已暂停', stopped: '已终止', done: '已完成' };
 const TU_ARM_PHASE = { ok: '到位', moving: '运动中', failed: '失败', stuck: '卡住未返回', '-': '-' };
 // 暂停点上的恢复动作(后端按暂停步骤给出可选子集): t=按钮文字 c=样式 q=点击前的确认
@@ -3778,6 +3860,8 @@ const TU_ACTIONS = {
                     q: '跳过本站?\n跳过前请确认两臂已放料/断真空(流水线页裁剪卡 ⚡断电 / 夹爪松开)。' },
   skip_pose:      { t: '⏭ 跳过姿态直接跑流水线', c: 'warn',
                     q: '双臂不在到位姿态就直接启动流水线,确认?' },
+  skip_reloc:     { t: '⏭ 跳过重定位继续', c: 'warn',
+                    q: '跳过到站重定位?\n位姿未经纠偏,将按当前位姿做到位校验并继续。' },
   rerun_flow:     { t: '↻ 重跑本站流水线', c: '' },
   terminate:      { t: '■ 终止协作', c: 'danger',
                     q: '终止协作?\n终止后双臂停在原位、交人工处理(流水线中会先软停)。' },
@@ -3846,7 +3930,7 @@ function tuRenderStatus(s) {
         : (f.failed ? `异常停线: ${f.failed}` : `已停 · 完成 ${f.rounds_done} 轮`))
     : '-';
   const marks = s.step_marks || {};
-  tuEl('tuTimeline').innerHTML = TU_STEPS.map(([k, cn]) => {
+  tuEl('tuTimeline').innerHTML = tuSteps().map(([k, cn]) => {
     const m = marks[k];
     const cls = 'tu-step' + (m ? ' ' + m : '') + ((st === 'paused' && s.paused_step === k) ? ' paused' : '');
     return `<span class="${cls}">${cn}</span>`;
@@ -3944,6 +4028,34 @@ function tuFillSettings() {
   tuEl('tuSlowDown').checked = sOn ? sOn.checked : !!S.slowdown;
   tuEl('tuSlowDist').value = sD ? sD.value : String(S.slow_dist ?? 0.5);
   tuEl('tuSlowSpeed').value = sV ? sV.value : String(S.slow_speed ?? 0.2);
+  // 到站重定位(站名下拉在 tuRenderRoute → tuFillReloc 里按路线重建,这里只填数值)
+  tuEl('tuRelocHalf').value = S.reloc_half_m ?? 2;
+  tuEl('tuRelocTimeout').value = S.reloc_timeout_s ?? 20;
+}
+// 到站重定位的站名下拉:选项 = 路线里的各站(按名字,星标编辑后 id 会变)
+function tuFillReloc() {
+  const sel = tuEl('tuRelocStation');
+  const S = (tuCfg && tuCfg.settings) || {};
+  const names = [...new Set(tuRoute().map(s => String(s.name || '').trim()).filter(Boolean))];
+  sel.innerHTML = '';
+  const off = document.createElement('option');
+  off.value = '';
+  off.textContent = names.length ? '关 — 不做' : '关 — (路线为空)';
+  sel.appendChild(off);
+  for (const n of names) {
+    const o = document.createElement('option');
+    o.value = n;
+    o.textContent = `到 ${n} 时`;
+    sel.appendChild(o);
+  }
+  if (S.reloc_station && !names.includes(S.reloc_station)) {
+    // 配置的站已不在路线里:如实显示(启动协作时后端会给警告),别悄悄清掉
+    const o = document.createElement('option');
+    o.value = S.reloc_station;
+    o.textContent = `到 ${S.reloc_station} 时(已不在路线里)`;
+    sel.appendChild(o);
+  }
+  sel.value = S.reloc_station || '';
 }
 function tuSettingsFromForm() {
   return {
@@ -3959,11 +4071,18 @@ function tuSettingsFromForm() {
     arrive_tol_m: (parseFloat(tuEl('tuArriveTol').value) || 5) / 100,
     arrive_tol_deg: parseFloat(tuEl('tuArriveTolDeg').value),
     arrive_retries: parseInt(tuEl('tuArriveRetries').value, 10),
+    reloc_station: tuEl('tuRelocStation').value || '',
+    reloc_half_m: Number.isFinite(parseFloat(tuEl('tuRelocHalf').value))
+      ? Math.max(0, Math.min(10, parseFloat(tuEl('tuRelocHalf').value))) : 2,   // 清空=回到默认 2m
+    reloc_timeout_s: Math.max(5, Math.min(120, parseInt(tuEl('tuRelocTimeout').value, 10) || 20)),
   };
 }
 function tuSettingsChanged() {
   if (!tuCfg || tuActive()) return;
-  tuSave({ settings: tuSettingsFromForm() });
+  tuSave({ settings: tuSettingsFromForm() }).then(() => {
+    // 重定位的可信区域画在 🚗底盘页地图上(橙色虚线框):保存完成后重取工件,让框跟着动
+    if (chArtifacts) API.chArtifacts().then(d => { chArtifacts = d; }).catch(() => {});
+  });
   // 同步到底盘页的记忆与下拉,两边保持一致
   const nav = tuEl('chNavMode'), spd = tuEl('chSpeedRatio');
   localStorage.setItem('chNavMode', tuEl('tuNavMode').value);
@@ -3982,6 +4101,7 @@ function tuSettingsChanged() {
 
 // ---- 路线 ----
 function tuRenderRoute() {
+  tuFillReloc();                      // 路线(站名)变了,到站重定位的下拉跟着重建
   const box = tuEl('tuRoute');
   box.innerHTML = '';
   const st = tuRoute();
@@ -4379,7 +4499,8 @@ tuEl('tuOpenFlow').addEventListener('click', () => {
 tuEl('tuRefreshLogs').addEventListener('click', tuLoadLogs);
 ['tuRounds', 'tuFlowRounds', 'tuArmOrder', 'tuLegTimeout', 'tuArriveTol',
  'tuArriveTolDeg', 'tuArriveRetries', 'tuNavMode', 'tuSpeedRatio',
- 'tuSlowDown', 'tuSlowDist', 'tuSlowSpeed']
+ 'tuSlowDown', 'tuSlowDist', 'tuSlowSpeed',
+ 'tuRelocStation', 'tuRelocHalf', 'tuRelocTimeout']
   .forEach(id => tuEl(id).addEventListener('change', tuSettingsChanged));
 {
   const det = tuEl('tuLogs').closest('details');       // 展开日志详情时拉一次列表

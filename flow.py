@@ -74,6 +74,20 @@
     +74→−168mm;y 才是上下高度轴),前后/左右偏差 ≤17/9mm)。开关关着=
     原调用不变。
 
+  - 颠倒袋转正(arms.armleft.upright_fix,2026-12-07;按方案保存,默认关;
+    **只在裁剪方案生效**): 料筐里个别袋"头尾颠倒"(同一面朝上、袋头朝下)。扫描时按 :7100 的袋头
+    偏角判出来(head_dev_deg≈±180°,正立袋≈0°,见 pick_flow.bag_upside_down),
+    吸取不变(吸嘴吸袋心,与朝向无关),**A2 点1→点2 这一段里只把 J7 转
+    j7_deg(默认 −180°=J7 负向)**:J7 轴就是法兰/吸嘴轴,吸嘴位置一个微米
+    不动,其余关节照示教插值 —— 不加点、不单独停顿、不改示教。点2 之后的
+    路点带着同一偏置(吸着袋的全程保持转正后的方向),断真空后的下一次
+    关节回放(回 A1)把 J7 转回示教值。只动 J7 不走直线规划,所以启动时与
+    首次使用前各做一次自检(FK 证明只是绕吸嘴轴自转 + J7 在限位内)。
+    腕部相机离吸嘴轴 ~89mm:转正后甩到吸嘴另一侧,A2 处的闸门测不到码 →
+    转正的那一袋跳过闸门(见 _gate_or_skip)。经典流程(非裁剪)的 A2 是
+    笛卡尔重锚回放,直线规划器带不了 180° 腕部自转 —— 那里不接(开关勾了
+    也不转,就绪清单与网页都会说明)。
+
   - 裁剪机构方案(cfg.cutter.enabled,2026-11-11 流水线3): 中间件换成
     Jetson 裁剪机构(推杆+升降台,ws_control.py,cutter_client.py)。
     左臂每轮两吸两放两推: A1吸取位到位→自动视觉吸①→A2放料正上方
@@ -127,7 +141,8 @@ from cartesian import (cartesian_delta_move, plan_cartesian_path,
                        _R_to_quat as R_to_quat)
 from depth_provider import DepthError, DepthSession, ensure_ros_env
 from flow_align import MarkerFinder, measure_marker_base
-from pick_flow import (PickUnreachableError, lift_replaces_bag_level,
+from pick_flow import (PickUnreachableError, bag_upside_down,
+                       lift_replaces_bag_level,
                        lift_target, per_bag_residual,
                        quat_to_R, quat_to_rpy_deg, R_to_rpy_deg,
                        rpy_deg_to_R, same_pose, scan_once, T_from)
@@ -293,6 +308,111 @@ def _roll_tool_quat(quat, deg):
     画面角差 ≈ 工具自转角,绕基座 Z 修会把水平的工具轴甩出去(修正不对
     的根因),改为纯工具自转。返回新姿态四元数 [x,y,z,w]。"""
     return R_to_quat(quat_to_R(*[float(v) for v in quat]) @ _Rz(deg))
+
+
+# ===========================================================================
+# 颠倒袋转正(2026-12-07,arms.armleft.upright_fix): A2 点1→点2 这一段里只转 J7
+# ===========================================================================
+# fk 响应没带关节限位时的兜底(y2_p_dt_710vg: joint7 ±3.124139rad = ±179°)。
+# 正常情况 ik_helper 的 fk 响应直接带 URDF 限位,用不到它。
+J7_LIMIT_FALLBACK_DEG = 179.0
+
+
+def _j7_fixed_wps(wps: list, base: int, fix_deg: float):
+    """自第 2 个路点(整动作绝对序号 ≥1,即 base+本段下标 ≥1)起给 J7 加
+    fix_deg,返回 (新路点表, 改了几处)。
+
+    点1 不动: J7 的转动全部落在 点1→点2 这一段里(其余关节照示教插值)。
+    之后的路点(点3…)带同一偏置 —— 吸着袋的全程腕部保持转正后的方向,直到
+    断真空后下一次不带偏置的关节回放(回 A1)把 J7 转回示教值。
+    不改入参(配置里的路点字典、启动PBVS 的平移关节表都是共享的): 改过的
+    点换成新字典,并记私有键 _j7_fix,重锚段(笛卡尔)据此把目标姿态也绕
+    工具Z 转过去 —— 否则 IK 会把 J7 原路转回去,把袋拧回颠倒。"""
+    out, n = [], 0
+    for i, w in enumerate(wps):
+        if base + i < 1:
+            out.append(w)
+            continue
+        q = [float(v) for v in w["joints_deg"]]
+        if len(q) != 7:
+            raise ValueError(f"颠倒袋转正: 路点关节角是 {len(q)} 个,不是 7 个"
+                             " —— 该方案不是 7 轴臂的路点")
+        q[6] += float(fix_deg)
+        nw = dict(w)
+        nw["joints_deg"] = q
+        nw["_j7_fix"] = float(fix_deg)
+        out.append(nw)
+        n += 1
+    return out, n
+
+
+def j7_fix_check(arm: str, wps: list, base: int, fix_deg: float):
+    """颠倒袋转正自检(动臂之前做: 启动时对示教路点、首次使用时对本次实际
+    下发的路点各一次)。返回 None = 通过,否则返回不通过的原因。
+
+    ① FK 几何: 路点 J7 加 fix_deg 后,法兰位置应与示教一致(<0.5mm),姿态
+       变化应恰好是绕工具Z(吸嘴轴)自转 fix_deg(矩阵残差 <0.01 ≈ 0.6°)。
+       注意"位置不变"本身证明不了轴 —— 任何转动关节其子坐标系原点都在轴
+       上,所以轴也要核。前提来自 URDF(joint7 轴 = 法兰Z;12-07 用
+       tl_kinematics 实测 J7 单独变化 180° 时法兰位置变化 0.000µm、姿态
+       恰为绕工具Z 转 180.000°),换臂型/换 URDF 后由这里拦住。
+    ② 限位: 加转角后的各关节仍在 URDF 限位内(J7 是 ±179°: 示教 J7<+1°
+       时再减 180° 就出界 —— 与其让控制器中途卡在限位上,不如出发前说清楚)。
+    逆解环境不可用等抛 RobotError,由调用方转成提示。"""
+    fix_deg = float(fix_deg)
+    for i, w in enumerate(wps):
+        if base + i < 1:
+            continue                            # 点1 不带偏置,不用查
+        q0 = [float(v) for v in w["joints_deg"]]
+        q1 = list(q0)
+        q1[6] += fix_deg
+        f0 = plan_cartesian_path(arm, q0, op="fk")
+        f1 = plan_cartesian_path(arm, q1, op="fk")
+        tag = f"{arm} 点{base + i + 1}"
+        dpos = float(np.linalg.norm(np.array(f1["pos_m"], float)
+                                    - np.array(f0["pos_m"], float))) * 1000.0
+        if dpos > 0.5:
+            return (f"{tag} J7{fix_deg:+.0f}° 后法兰位置偏了 {dpos:.1f}mm —— "
+                    "与 J7 轴=吸嘴轴 不符(臂型/URDF 变了?),不能这样转正")
+        R0 = quat_to_R(*[float(v) for v in f0["quat"]])
+        R1 = quat_to_R(*[float(v) for v in f1["quat"]])
+        resid = float(np.linalg.norm(R0.T @ R1 - _Rz(fix_deg)))
+        if resid > 0.01:
+            return (f"{tag} J7{fix_deg:+.0f}° 后姿态不是绕吸嘴轴自转 "
+                    f"{fix_deg:+.0f}°(残差 {resid:.3f}) —— 不能这样转正")
+        lower = [float(v) for v in (f1.get("joint_lower_deg") or [])]
+        upper = [float(v) for v in (f1.get("joint_upper_deg") or [])]
+        if len(lower) >= 7 and len(upper) >= 7:
+            for j in range(7):
+                if q1[j] < lower[j] - 0.01 or q1[j] > upper[j] + 0.01:
+                    return (f"{tag} J7{fix_deg:+.0f}° 后关节 J{j + 1}={q1[j]:.1f}° "
+                            f"超出限位 [{lower[j]:.0f}, {upper[j]:.0f}]° —— "
+                            "重新示教 A2 该点,或减小转正角度")
+        elif abs(q1[6]) > J7_LIMIT_FALLBACK_DEG:
+            return (f"{tag} J7{fix_deg:+.0f}° 后 J7={q1[6]:.1f}° 超出 "
+                    f"±{J7_LIMIT_FALLBACK_DEG:.0f}° —— 重新示教 A2 该点,"
+                    "或减小转正角度")
+    return None
+
+
+def upright_fix_preflight(cfg: dict):
+    """启动自检(FlowRunner.start 调): 颠倒袋转正开着、且本次真会用到(左臂
+    跑、没跳过吸取、A2≥2 点)时,提前核对 A2 各路点加转角后的几何与限位。
+    返回 None = 通过/用不到;否则返回原因(转成"前置检查未通过",开跑前
+    就拦住 —— 那时手上没袋,比吸了一袋颠倒袋停在 A1 再报错强得多)。"""
+    la = cfg["arms"]["armleft"]
+    u = la.get("upright_fix") or {}
+    if not u.get("enabled") or la.get("skip_pick"):
+        return None
+    wps = la["actions"]["A2_place"]["waypoints"]
+    if len(wps) < 2:
+        return None                # 就绪清单已提示"无处可转",不算阻断
+    try:
+        why = j7_fix_check("armleft", wps, 0, float(u.get("j7_deg", -180.0)))
+    except RobotError as e:
+        return (f"颠倒袋转正自检做不了(正运动学不可用): {e} —— 检查逆解环境,"
+                "或先取消左臂『颠倒袋自动转正』")
+    return f"颠倒袋转正自检未过: {why}" if why else None
 
 
 class _Abort(Exception):
@@ -488,6 +608,12 @@ class ArmLoop:
         self._cycle_phases: list[list] = []        # [[phase, 耗时s], ...]
         self._cycle_actions: list[dict] = []
         self._cycle_gates: list[dict] = []
+        # 颠倒袋转正(arms.armleft.upright_fix,2026-12-07):
+        #   _bag_j7_deg  当前吸着的这袋要补的 J7 转角(吸取时按袋头朝向定,
+        #                0=不转),由紧接着的 A2 回放消费、用完清零;
+        #   _j7_checked  本次运行的自检已过(只做一次,见 _j7_fix_selftest)。
+        self._bag_j7_deg = 0.0
+        self._j7_checked = False
         # 单臂测试(start(only=...)): 只跑 1 个循环自动停,不等另一臂令牌
         self.single_shot = False
         # 轮次(start(rounds=N)): 该臂跑满 N 个循环后自动停;None=连续
@@ -623,7 +749,8 @@ class ArmLoop:
         return self.runner.cfg["move"]
 
     def play_action(self, name: str, reanchor: bool = False,
-                    wp_range=None, bin: str | None = None):
+                    wp_range=None, bin: str | None = None,
+                    j7_fix: float = 0.0):
         """示教动作回放: 关节路点序列 + 段后验证补走 + 中途真空触发。
 
         动作配置 vacuum = {"event": "grab"|"release", "at": "start"|k|"end"},
@@ -644,6 +771,15 @@ class ArmLoop:
         reanchor=True(闸门后的 A2/B2/B4 用): 若紧前的对准闸门留有平移
         Δ锚,各路点示教位姿 +Δ锚 后按笛卡尔逐点走,让视觉修正传导进
         下降/退出轨迹;Δ 缺失或 < reanchor_min_mm 时退回纯关节回放。
+
+        j7_fix(颠倒袋转正,2026-12-07;非 0 才生效): 自第 2 个路点(整动作
+        绝对序号≥1)起 J7 加 j7_fix —— 点1→点2 这一段里腕部绕吸嘴轴自转,
+        吸嘴位置不动、其余关节照示教插值。之后带同一偏置的路点(点3…)
+        在重锚段里目标姿态也绕工具Z 转过去。不带 j7_fix 的下一次回放自然
+        把 J7 转回示教值。见模块头"颠倒袋转正"。
+
+        返回: 本段实际带上的 J7 偏置(度;0.0=没带/动作被跳过)。调用方据此
+        决定紧随其后的闸门跳不跳(转正后腕部相机不在原视野)。
         """
         meta = flow_store.ACTIONS_META[self.arm][name]
         act = self.runner.cfg["arms"][self.arm]["actions"][name]
@@ -660,7 +796,7 @@ class ArmLoop:
             self._gate_offset = None            # 本段消费不了挂起的闸门Δ,作废
             self.runner.runlog.event("action_skip", self.arm, action=name,
                                      reason="no_waypoints")
-            return
+            return 0.0
         shifted = (self._shifted_wps or {}).get((name, bin))
         if shifted is None and bin == "R":
             # 右仓尾段为空 → effective=左仓路线,平移键也落左仓那份
@@ -680,7 +816,18 @@ class ArmLoop:
                 # 动作,后续段仍要用;区别于"整动作无路点"的作废)
                 self.say(f"{name}: 路点区间[{a}:{b if b is not None else '末'}]"
                          "为空,跳过分段")
-                return
+                return 0.0
+        n_fix = 0
+        if j7_fix:
+            # 颠倒袋转正: 自第 2 个路点起 J7 加偏置(见模块头)。本段没有第 2 个
+            # 路点就无处可转 —— 提示后按原方向走(就绪清单里也提示过)
+            taught_wps = wps                 # 自检要拿"未加偏置"的路点自己加
+            wps, n_fix = _j7_fixed_wps(wps, base, float(j7_fix))
+            if not n_fix:
+                self.say(f"{name}: ⚠ 本段没有第 2 个路点,颠倒袋转正无处可转"
+                         " —— 本袋按原方向走")
+            else:
+                self._j7_fix_selftest(taught_wps, base, float(j7_fix), name)
         if (meta.get("wait") == "center_free"
                 and self.runner.handoff.center_owner != self.arm):
             # 自己已持锁(center_serialize 的 A1)时不再等 —— 防自等死锁
@@ -700,13 +847,17 @@ class ArmLoop:
             else:
                 off = np.asarray(self._gate_offset, float)
         tag = self.SIM_TAG          # 真跑=空串;裁剪机构测试=〔臂占位〕
+        # 颠倒袋转正的提示: 转动落在"点1→点2"这一段,之后各点带着偏置
+        fix_txt = (f"〔颠倒袋转正: 点1→点2 这一段里 J7{float(j7_fix):+.0f}°,"
+                   "吸嘴位置不动〕" if n_fix else "")
         self.set_phase(name)
         self.say((f"{tag}{name}{bin_txt}: 重锚回放 {len(wps)} 点"
-                  f"(闸门Δ={np.round(off * 1000.0, 1).tolist()}mm)")
+                  f"(闸门Δ={np.round(off * 1000.0, 1).tolist()}mm){fix_txt}")
                  if off is not None else
                  (f"{tag}{name}{bin_txt}: 回放 {len(wps)} 个路点"
                   + (f"(真空{ '吸' if vac['event'] == 'grab' else '断'}"
-                     f" @ {vac.get('at', 'end')})" if vac else "")))
+                     f" @ {vac.get('at', 'end')})" if vac else "")
+                  + fix_txt))
 
         # —— 动作计时: 起止时间/耗时/速度%随动作记录进运行日志与循环汇总
         m0 = time.monotonic()
@@ -717,6 +868,8 @@ class ArmLoop:
                "wp_range": (list(wp_range) if wp_range is not None else None),
                "mode": ("sim" if self.SIM else
                         "reanchor" if off is not None else "joint"),
+               # 颠倒袋转正: 本段实际带上的 J7 偏置(度;None=没转)
+               "j7_fix_deg": (float(j7_fix) if n_fix else None),
                "startup_shift_mm": ([round(float(v) * 1000.0, 2)
                                      for v in self._startup_delta]
                                     if shifted is not None else None),
@@ -806,6 +959,10 @@ class ArmLoop:
                        t_end=flow_runlog.iso(), pose_end=self._pose_snap())
             self.say(f"{name}: {tag}完成 {rec['duration_s']}s"
                      f"(speed {speed}%)")
+            # 回报本段实际带上的 J7 偏置(颠倒袋转正): 调用方据此决定紧随其后
+            # 的 A2 闸门跳不跳(转正后腕部相机甩到吸嘴另一侧,测不到码)。
+            # 没转 = 0.0 —— 腕部此刻就是示教姿态
+            return float(j7_fix) if n_fix else 0.0
         except BaseException as e:               # 记下失败动作再原样上抛
             if off is not None and isinstance(e, RobotError):
                 # 重锚段失败别只留一句"未到位":带上 Δ锚 与分型提示
@@ -816,6 +973,15 @@ class ArmLoop:
                           "实物没挪而闸门Δ大=该站参考过期,重录参考"
                           "(⚡回观察位并测复核)再试;实物挪过或被挡="
                           "查工装位置与另一臂占位",)
+                if n_fix:
+                    # 带 J7 偏置的重锚段(笛卡尔)另有一层原因: 直线规划器的
+                    # 跳解护栏不接受 180° 的腕部自转(真·逆解实测),臂停在
+                    # 出发点、袋仍吸附 —— 说清楚是哪两种功能撞在一起了
+                    e.args = (e.args[0] + f";本段还带着颠倒袋转正(J7"
+                              f"{float(j7_fix):+.0f}°): 闸门重锚的直线规划"
+                              "带不了这么大的腕部自转 —— 转正的那一袋本应"
+                              "跳过其后的闸门(见 _gate_or_skip),请核对"
+                              "调用点",)
             rec.update(status=("abort" if isinstance(e, _Abort) else "error"),
                        error=f"{type(e).__name__}: {e}",
                        duration_s=round(time.monotonic() - m0, 3),
@@ -824,6 +990,26 @@ class ArmLoop:
         finally:
             self.runner.runlog.event("action", self.arm, **rec)
             self._cycle_actions.append(rec)
+
+    def _j7_fix_selftest(self, wps: list, base: int, fix: float, name: str):
+        """颠倒袋转正的出发前自检(本次运行只做一次;臂占位测试不做)。
+
+        启动时 FlowRunner.start 已对示教路点查过(upright_fix_preflight),这里
+        查的是本次实际要下发的路点(启动PBVS 平移重解后 J7 可能略有不同)。
+        不通过 = 出发前停线: 此时臂还在 A1 吸取位、袋吸附着 —— 不会带着错
+        的理解(比如 J7 不是吸嘴轴、或 J7 出限位)进放料区转腕。"""
+        if self.SIM or self._j7_checked:
+            return
+        try:
+            why = j7_fix_check(self.arm, wps, base, fix)
+        except RobotError as e:
+            why = f"正运动学不可用({e})"
+        if why:
+            raise ValueError(
+                f"颠倒袋转正自检未过({name}): {why} —— 臂未动,停在吸取位"
+                "(袋仍吸附着,人工取袋);修正 A2 示教或取消左臂"
+                "『颠倒袋自动转正』后再启动")
+        self._j7_checked = True
 
     def _traj(self, wps: list, speed: int, name: str):
         """执行一段关节轨迹 + 段后到位验证,超差补走一次。
@@ -881,7 +1067,11 @@ class ArmLoop:
 
         Δ锚 是闸门收敛后的纯平移(move_delta 不改姿态),平移后的首点
         ≈ 当前末端 → 臂从视觉校准过的位置沿示教轨迹的"形状"下降/退出,
-        每点段后按放置容差做 FK 残差验证(内含补走一次)。"""
+        每点段后按放置容差做 FK 残差验证(内含补走一次)。
+
+        颠倒袋转正(2026-12-07): 带 _j7_fix 的路点,目标姿态同样绕工具Z 转
+        过去 —— 吸着袋的腕部保持转正后的方向。不转的话 IK 会按示教姿态把
+        J7 原路拧回去(位置不变、袋被转回颠倒)。"""
         mv = self._mv_cfg()
         for i, w in enumerate(wps):
             ep = w.get("end_pose") or {}
@@ -889,7 +1079,11 @@ class ArmLoop:
                 raise ValueError(f"{name} 路点{i} 缺 end_pose —— 重新"
                                  "示教一遍该动作即可补全")
             tgt = [float(ep["position"][k]) + float(off[k]) for k in range(3)]
-            rpy = quat_to_rpy_deg([float(v) for v in ep["orientation"]])
+            quat = [float(v) for v in ep["orientation"]]
+            fix = float(w.get("_j7_fix") or 0.0)
+            if fix:
+                quat = _roll_tool_quat(quat, fix)
+            rpy = quat_to_rpy_deg(quat)
             self.move_target(tgt, rpy, f"{name}·重锚p{i}",
                              tol_xy_mm=mv["place_xy_tol_mm"],
                              tol_z_mm=mv["place_z_tol_mm"], speed=speed)
@@ -1570,6 +1764,51 @@ class ArmLoop:
             return
         self.scan_and_pick(from_current=from_current)
 
+    def _upright_cfg(self):
+        """本臂的『颠倒袋自动转正』配置(arms.<arm>.upright_fix);没有就 None。
+        配置里没有这一项(老方案/测试用的最小配置)一律当关。"""
+        try:
+            slot = (self.runner.cfg.get("arms") or {}).get(self.arm) or {}
+        except AttributeError:                 # cfg 不是字典的极简桩
+            return None
+        return slot.get("upright_fix") or None
+
+    def _upright_on(self) -> bool:
+        """左臂『颠倒袋自动转正』开关(arms.armleft.upright_fix,按方案保存)。"""
+        return bool((self._upright_cfg() or {}).get("enabled"))
+
+    def _note_upright(self, row: dict):
+        """吸住一袋后决定它要不要转正(arms.armleft.upright_fix,2026-12-07):
+        袋头朝下 = 颠倒 → 记下 J7 转角,紧随其后的 A2 回放用 j7_fix 消费。
+        开关关着 / 不颠倒 / 朝向未知 / 非裁剪方案 → 0(不转),行为与原先逐位
+        一致。只在裁剪方案生效: 那里的 A2 是关节回放;经典流程 A2 走笛卡尔
+        重锚,直线规划器带不了 180° 腕部自转(见 _loop_left 处的说明)。"""
+        self._bag_j7_deg = 0.0
+        up = bag_upside_down(row)
+        u = (self._upright_cfg() or {})
+        if up is None:
+            if u.get("enabled"):
+                self.say("袋头朝向未知(检测无关键点) —— 不转正,按原方向放")
+            return
+        if not up:
+            return
+        if not u.get("enabled"):
+            self.say("这袋颠倒(袋头朝下),但左臂『颠倒袋自动转正』没勾 —— "
+                     "按原方向放")
+            return
+        try:
+            cutter = bool((self.runner.cfg.get("cutter") or {}).get("enabled"))
+        except AttributeError:                 # cfg 不是字典的极简桩
+            cutter = False
+        if not cutter:
+            self.say("这袋颠倒(袋头朝下),但本方案没启用裁剪编排 —— "
+                     "『颠倒袋自动转正』只在裁剪方案(流水线3)生效,按原方向放")
+            return
+        fix = float(u.get("j7_deg", -180.0))
+        self._bag_j7_deg = fix
+        self.say(f"⚠ 这袋颠倒: A2 点1→点2 这一段里只转 J7 {fix:+.0f}° 转正"
+                 "(吸嘴位置不动,其余关节照示教走);放完回 A1 时 J7 自动转回")
+
     def _scan_for_pick(self, pcfg: dict, from_current: bool,
                        rescan: bool = False) -> list:
         """① 物料检测: (回扫描位 →) 取帧 → YOLO+深度 → 基座系点位 → 分层排序。
@@ -1611,14 +1850,23 @@ class ArmLoop:
         成功返回 {aim_xy, aim_z, tgt_rpy}(下压段用);规划不出 → 走
         _manual_check_skip 后返回 None(调用方重扫再选下一袋)。"""
         bag_label = row.get("label") or f"L{row.get('layer')}-#{row.get('slot', row.get('order'))}"
+        # 袋头朝向(颠倒袋转正的依据,2026-12-07): 偏角≈0 正立 / ≈±180 颠倒
+        upside = bag_upside_down(row)
+        dev = row.get("head_dev_deg")
+        dev_txt = ("袋头偏角未知(检测无关键点)" if dev is None else
+                   f"袋头偏角 {float(dev):+.1f}°")
         self.say(f"吸取目标 {bag_label}(顺位#{row['order']}) "
-                 f"{row['cls']} z={row['z_mm']:.0f}mm")
+                 f"{row['cls']} z={row['z_mm']:.0f}mm"
+                 + (f";⚠ 颠倒({dev_txt},袋头朝下)" if upside
+                    else (f";{dev_txt}" if self._upright_on() else "")))
         self.runner.runlog.event(
             "scan", self.arm, rows=len(rows), target_order=row["order"],
             layer=row["layer"], slot=row.get("slot"), label=bag_label,
             cls=row["cls"],
             z_mm=round(float(row["z_mm"]), 1),
-            p_base_mm=[round(float(v) * 1000.0, 1) for v in row["p_base"]])
+            p_base_mm=[round(float(v) * 1000.0, 1) for v in row["p_base"]],
+            head_dev_deg=(round(float(dev), 2) if dev is not None else None),
+            upside_down=upside)
         res = (np.array(pcfg.get("residual_mm", [0, 0, 0]), float) / 1000.0
                + per_bag_residual(pcfg, row))
         aim_xy = np.array(row["p_base"][:2]) + res[:2]
@@ -1756,6 +2004,7 @@ class ArmLoop:
                                  f"({skipped}) —— 请人工处理后重新启动流水线")
             ctx = self._pick_candidate(pcfg, cand[0], rows)
             if ctx is not None:
+                self._note_upright(cand[0])      # 颠倒袋? 记下 J7 转角给 A2
                 break
             # 有一袋挂起后人工确认了继续: 现场可能被动过,重扫再选下一袋
             rows = self._scan_for_pick(pcfg, from_current, rescan=True)
@@ -2107,12 +2356,21 @@ class ArmLoop:
                {"shared_from": "armright",
                 "source_delta_mm": adopt.get("src_off_mm")}))
 
-    def _gate_or_skip(self, obs_action: str, which: str, where: str):
+    def _gate_or_skip(self, obs_action: str, which: str, where: str,
+                      skip_reason: str | None = None):
         """段后对准闸门: 观察位动作有路点才测(Δ 锚在观察位末点上,
         动作空=无观察位,测出的 Δ 是幻影,绝不能修);空则跳过并提示,
         后续 reanchor 回放自然退纯关节。
         gate.mode=startup: 流程首个真测了的闸门=启动PBVS,通过即把 Δ
-        定标到全臂(见 _latch_startup_delta),此后所有闸门全跳过。"""
+        定标到全臂(见 _latch_startup_delta),此后所有闸门全跳过。
+        skip_reason(2026-12-07 颠倒袋转正): 调用方说明这次为什么不能测 ——
+        转正后腕部相机甩到了吸嘴另一侧(离吸嘴轴 ~89mm),码不在原视野、
+        视差基准(参考录制时的相机观感)也不成立,本袋按示教位放、不测不修。"""
+        if skip_reason:
+            self.say(f"闸门[{where}]: 跳过 —— {skip_reason}")
+            self.runner.runlog.event("gate_skip", self.arm, which=which,
+                                     reason="upright_fix")
+            return
         if (self.runner.cfg["gate"].get("mode") == "startup"
                 and self._shifted_wps is not None):
             if self._shifted_wps:
@@ -2369,6 +2627,10 @@ class ArmLoop:
                 self._gate_or_skip("A1_transfer", "align", "中间件")
                 if not ser and not self.single_shot:
                     self.runner.handoff.wait_fixture("EMPTY", self)
+                # 注意: 经典流程不接『颠倒袋转正』(2026-12-07)—— 这里 A2 在闸门
+                # 修正之后是笛卡尔重锚回放,直线规划器的跳解护栏不接受 180° 的
+                # 腕部自转(真·逆解实测: 跳解护栏 203°>45°,自适应分段后仍不可行),
+                # 带着袋停在点1。转正只在裁剪方案的关节回放里做(_loop_left_cutter)。
                 self.play_action("A2_place", reanchor=True)   # 闸门Δ传导
                 if wp_center:
                     self._release_center_or_warn("A2_place")
@@ -2416,6 +2678,13 @@ class ArmLoop:
         hand = self.runner.handoff
         note = self.runner.note
         a2act = self.runner.cfg["arms"][self.arm]["actions"]["A2_place"]
+
+        def _upright_skip(applied):
+            """A2 等待点之后的闸门要不要跳: 这一摞做了颠倒袋转正(applied≠0)
+            就跳 —— 腕部相机甩到了吸嘴另一侧,测不到码(见 _gate_or_skip)。"""
+            return (f"这袋做了颠倒袋转正(J7 {applied:+.0f}°),腕部相机已甩到吸嘴"
+                    "另一侧、测不到码 —— 本袋按示教位放,不测不修"
+                    if applied else None)
 
         class _Quiet:
             """后台线程的 wait_fixture 替身: 不抢左臂相位显示。"""
@@ -2500,13 +2769,16 @@ class ArmLoop:
             self.play_action("A1_transfer")            # A1=吸取位
             self._pick_or_skip("pick1")                # 到位后自动视觉吸取
             self.post_grip("A1_transfer")
-            self.play_action("A2_place", wp_range=(0, 2))   # 到点2等/放
+            fix = self._bag_j7_deg                # 颠倒袋转正(0=不转)
+            applied = self.play_action("A2_place", wp_range=(0, 2),   # 到点2等/放
+                                       j7_fix=fix) or 0.0
             if prev_done is not None:
                 self.set_phase("cutter_wait_push2")
                 self.say("裁剪: 等上一轮推②回位(托盘让位)再放第1摞"
                          "(通常吸料途中已完成,到点即过)")
                 self._wait_evt(prev_done, prev_box)   # 推②失败=托盘没让位
-            self._gate_or_skip("A2_place", "align", "裁剪放料区")
+            self._gate_or_skip("A2_place", "align", "裁剪放料区",
+                               skip_reason=_upright_skip(applied))
             if a2_simple:
                 self.say("A2 点2 到位,断真空放第1摞")
                 self.runner.vacuum(self, "release")
@@ -2527,14 +2799,18 @@ class ArmLoop:
                 finally:
                     armed.set()
             self._spawn(_push1, f"cutter-push1-{self.cycles + 1}")
-            self.play_action("A2_place", reanchor=True, wp_range=(2, None))
+            self.play_action("A2_place", reanchor=True, wp_range=(2, None),
+                             j7_fix=fix)     # 点3 起带着转正后的腕部姿态
+            self._bag_j7_deg = 0.0
             if not a2_simple and a2_vac_rel:
                 released += 1            # [2:] 段内真空已释放(下降点)
             # ── 第 2 摞: 吸取(与升降/推①并行)→ A2 点2 等推杆回位 → 放 ──
-            self.play_action("A1_transfer")
+            self.play_action("A1_transfer")            # 回 A1 的关节回放把 J7 转回
             self._pick_or_skip("pick2")
             self.post_grip("A1_transfer")
-            self.play_action("A2_place", wp_range=(0, 2))   # 回点2等推杆
+            fix = self._bag_j7_deg                # 第②摞自己的颠倒袋转正(0=不转)
+            applied = self.play_action("A2_place", wp_range=(0, 2),   # 回点2等推杆
+                                       j7_fix=fix) or 0.0
             self.set_phase("cutter_wait_push1")
             self._wait_evt(armed, pbox)          # 推①可能尚未发出(右臂未清)
             self.say("裁剪: 等推①回位(回位=升降已在最低)再放第2摞"
@@ -2546,12 +2822,15 @@ class ArmLoop:
                 if pbox.get("t0") is not None:
                     self._cut_step("push1", pbox["t0"], ok=False, err=str(e))
                 raise
-            self._gate_or_skip("A2_place", "align", "裁剪放料区")
+            self._gate_or_skip("A2_place", "align", "裁剪放料区",
+                               skip_reason=_upright_skip(applied))
             if a2_simple:
                 self.say("A2 点2 到位,断真空放第2摞")
                 self.runner.vacuum(self, "release")
                 released += 1
-            self.play_action("A2_place", reanchor=True, wp_range=(2, None))
+            self.play_action("A2_place", reanchor=True, wp_range=(2, None),
+                             j7_fix=fix)
+            self._bag_j7_deg = 0.0
             if not a2_simple and a2_vac_rel:
                 released += 1            # [2:] 段内真空已释放(下降点)
             # ── 推②(联动升)异步: 完成线程置 FILLED,左臂不等立刻下一轮 ──
@@ -2892,13 +3171,16 @@ class SimArmLoop(ArmLoop):
 
     # ------------------------------------------------------------ 动作回放
     def play_action(self, name: str, reanchor: bool = False,
-                    wp_range=None, bin: str | None = None):
+                    wp_range=None, bin: str | None = None,
+                    j7_fix: float = 0.0):
         # 真实 play_action 原样执行(空动作/空分段的跳过语义、路点等待、
-        # 真空触发、事件记录都在里面);这里只在进门时备好占位预算
+        # 真空触发、事件记录都在里面);这里只在进门时备好占位预算。
+        # j7_fix(颠倒袋转正)在臂占位里恒为 0: 吸取是占位的,不检测袋朝向
         self._plan = self._sim_plan(name, wp_range, bin)
         try:
             return super().play_action(name, reanchor=reanchor,
-                                       wp_range=wp_range, bin=bin)
+                                       wp_range=wp_range, bin=bin,
+                                       j7_fix=j7_fix)
         finally:
             self._plan = None
 
@@ -3224,6 +3506,13 @@ class FlowRunner:
               else flow_store.readiness(cfg, only=only_arm))
         if rd["missing"]:
             raise FlowError("前置检查未通过: " + ";".join(rd["missing"]))
+        # 颠倒袋转正(2026-12-07)启动自检: 左臂真跑且开关开着时,提前核对 A2
+        # 各路点加 J7 转角后的几何(只是绕吸嘴轴自转)与限位 —— 开跑前拦住,
+        # 那时手上没袋。臂占位测试不碰正运动学
+        if not arm_sim and only_arm in (None, "armleft"):
+            why = upright_fix_preflight(cfg)
+            if why:
+                raise FlowError("前置检查未通过: " + why)
 
         self.robot = robot
         self.cfg = cfg
@@ -3363,7 +3652,10 @@ class FlowRunner:
                            for k, v in slot["actions"].items()},
                 vacuums={k: v.get("vacuum")
                          for k, v in slot["actions"].items()},
-                refs=refs)
+                refs=refs,
+                # 颠倒袋转正(仅左臂有此项): 当次跑的是开还是关、转角多少
+                upright_fix=(slot.get("upright_fix")
+                             if a == "armleft" else None))
 
     def _watch_threads(self):
         """双臂线程都退出后收尾(异常停线时释放相机租约/复位状态)。"""
