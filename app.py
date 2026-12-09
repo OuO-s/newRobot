@@ -60,6 +60,7 @@ from pick_flow import (PickJob, compute_align_residual, precheck_rows,
 
 import flow_runlog
 import flow_store
+import alert_center
 import intervention
 import resume_store
 import speed_store
@@ -83,6 +84,8 @@ _PICK_LOCK = threading.Lock()
 
 # 双臂流水线(与一步到位模块互斥: 都会动左臂/占相机租约)
 _FLOW = FlowRunner()
+_MAIN_LOOP = None        # uvicorn 主事件循环(lifespan 里记下): 告警中心的「重新启动」
+                         # 要从工作线程调异步端点 flow_start,靠它回到主循环
 _TEST_PLAY: dict = {}          # 单动作试跑 {"runner","loop","thread"}
 _TEST_PLAY_LOCK = threading.Lock()
 
@@ -436,6 +439,8 @@ def _tour_guard_chassis():
 # ===========================================================================
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global _MAIN_LOOP
+    _MAIN_LOOP = asyncio.get_running_loop()    # 告警中心的「重新启动」从工作线程回到主循环用
     threading.Thread(target=_auto_resume, name="auto_resume",
                      daemon=True).start()
     yield
@@ -470,17 +475,30 @@ def health():
         "pose_service_alive": pose_alive,
         "ik_helper_present": IK_HELPER.is_file() and Path(SYS_PYTHON).is_file(),
         # 人工干预信号(如整箱某袋直线规划不可达): None=无待处理信号
+        # (12-09 起 = 告警中心里最严重的那条警报;全量看 alerts / GET /api/alerts)
         "intervention": intervention.HUB.active_signal(),
         # 流水线正挂起等人工确认: None=没在等(外部系统据此调
         # POST /api/flow/manual_check/resume 放行)
         "flow_hold": _FLOW.manual_check_hold(),
+        # 告警摘要(2026-12-09): 各级活跃条数 + 暂停中的环节(为空=没有暂停)
+        "alerts": {
+            "alarm": [s["code"] for s in alert_center.ALERTS.active("alarm")],
+            "warn": [s["code"] for s in alert_center.ALERTS.active("warn")],
+            "paused": [{"signal_id": h["signal_id"], "owner": h.get("owner"),
+                        "arm": h.get("arm"), "action": h.get("action"),
+                        "code": h.get("code")}
+                       for h in alert_center.ALERTS.holds()],
+        },
     }
 
 
 # ===========================================================================
-# 人工干预信号(2026-12-04): 吸取/流水线遇到不能自动处理的情况时发出,
-# 外部系统可轮询 GET /api/intervention(或 /api/health 的 intervention 字段)、
-# 进程内 intervention.HUB.add_listener(fn)、可选 webhook 推送。
+# 人工干预信号(2026-12-04)—— 兼容接口。12-09 起实现在告警中心(alert_center.py),
+# 新接口是下面的 /api/alerts*;这里保留旧路径与旧字段给已有接线:
+#   GET  /api/intervention            active(布尔)/signal(最严重的一条)/history/flow_hold
+#                                     + 12-09 新增: alerts(全部活跃)/paused(暂停中的)
+#   POST /api/intervention/ack        消最严重的一条(暂停中的不能只消警)
+#   POST /api/intervention/test|webhook
 # ===========================================================================
 class InterventionAckBody(BaseModel):
     signal_id: Optional[int] = None   # 给了且与当前活跃信号不符 → 不清除
@@ -494,9 +512,123 @@ class InterventionHookBody(BaseModel):
 @app.get("/api/intervention")
 def intervention_get():
     out = intervention.HUB.status()
+    snap = alert_center.ALERTS.snapshot()
+    # 12-09 新增字段(多信号并存 / 暂停清单);旧字段 active/signal/history 原样保留
+    out["alerts"] = snap["active"]
+    out["paused"] = snap["paused"]
     # 流水线正因这条信号挂起等人工确认(横幅据此显示「继续」而不是「已处理」)
     out["flow_hold"] = _FLOW.manual_check_hold()
     return out
+
+
+@app.post("/api/intervention/ack")
+def intervention_ack(body: InterventionAckBody):
+    return intervention.HUB.ack(acked_by="operator", note=body.note or "",
+                                signal_id=body.signal_id)
+
+
+@app.post("/api/intervention/test")
+def intervention_test():
+    """发一条测试信号(code=test),用于验证外部接线;同样需要 ack 才消。"""
+    return intervention.HUB.emit(code="test", source="manual",
+                                 arm="armleft", bag=None,
+                                 message="【测试】人工干预信号通道验证 —— "
+                                         "点『已处理』清除")
+
+
+@app.post("/api/intervention/webhook")
+def intervention_webhook(body: InterventionHookBody):
+    """配置 webhook(触发信号时 POST JSON 到该地址);留空关闭。"""
+    try:
+        url = intervention.HUB.set_webhook(body.webhook_url or "")
+    except (ValueError, OSError) as e:
+        raise _err(str(e), 400)
+    return {"ok": True, "webhook_url": url}
+
+
+# ===========================================================================
+# 告警中心(2026-12-09,alert_center.py): 全系统警报 + 暂停/恢复的对外接口。
+# 任何模块遇到需要人知道的事只调一次 ALERTS.raise_alert;外部系统(调度/上位机/
+# 声光报警)只需接这三个:
+#   GET  /api/alerts          {active:[…按严重程度排], paused:[…暂停中的], history,
+#                             webhook_url}  —— 轮询它,或配 webhook 被动接收
+#   POST /api/alerts/resume   {signal_id?, owner?, arm?, note} 放行暂停中的环节:
+#                             流水线挂起 → 「继续」(重扫/重发这一步/跳过这袋);
+#                             启动被裁剪机构拦下 → 按原参数重新启动
+#   POST /api/alerts/ack      {signal_id?|key?, note} 消一条警报(都不给=最严重的)
+#   POST /api/alerts/test     {level: warn|alarm}  测试信号
+#   POST /api/alerts/webhook  {webhook_url}  留空=关闭;每条信号 raised/cleared 时
+#                             POST {"event": …, …信号字段}
+# 进程内: alert_center.ALERTS.raise_alert(…) / register_resumer(owner, fn)。
+# ===========================================================================
+class AlertResumeBody(BaseModel):
+    signal_id: Optional[int] = None   # 给了且与当前暂停的信号不符 → 不放行
+    owner: Optional[str] = None       # 只放行某个环节: flow=流水线挂起 /
+                                      # flow_restart=启动被拦后的重新启动
+    arm: Optional[str] = None         # 只放行某一臂的挂起
+    note: str = ""
+
+
+class AlertAckBody(BaseModel):
+    signal_id: Optional[int] = None   # signal_id / key 都不给 = 最严重的那条
+    key: Optional[str] = None         # 条件型预警的身份(如 pick_low_material)
+    note: str = ""
+
+
+class AlertTestBody(BaseModel):
+    level: str = "alarm"              # warn(黄,不停机) / alarm(红)
+    code: str = "test"
+
+
+@app.get("/api/alerts")
+def alerts_get():
+    return alert_center.ALERTS.snapshot()
+
+
+@app.post("/api/alerts/resume")
+def alerts_resume(body: Optional[AlertResumeBody] = None):
+    """放行暂停中的环节(网页横幅「继续」也走这里)。筛选条件取交集,都不给=全部。
+    回执 {resumed, results:[…], note}: 没放行时 note 说明原因(机构还在动 /
+    信号对不上 / 当前没有暂停)。"""
+    body = body or AlertResumeBody()
+    return alert_center.ALERTS.resume(
+        signal_id=body.signal_id, owner=body.owner, arm=body.arm,
+        note=body.note or "")
+
+
+@app.post("/api/alerts/ack")
+def alerts_ack(body: Optional[AlertAckBody] = None):
+    """消一条警报。暂停中的信号不能只消(会留下没人放行的暂停)→ 不消并在
+    skipped_held 里点名,请改用 resume。"""
+    body = body or AlertAckBody()
+    c = alert_center.ALERTS
+    if body.signal_id is None and body.key is None:
+        return c.ack(acked_by="operator", note=body.note or "")
+    return c.clear(signal_id=body.signal_id, key=body.key, by="operator",
+                   note=body.note or "", why="acked")
+
+
+@app.post("/api/alerts/test")
+def alerts_test(body: Optional[AlertTestBody] = None):
+    """发一条测试信号,验证横幅/声音/webhook/外部接线。"""
+    body = body or AlertTestBody()
+    level = body.level if body.level in alert_center.LEVELS else "alarm"
+    if level == "warn":
+        msg = "【测试】预警通道验证(黄色,不停机) —— 点「知道了」清除"
+    else:
+        msg = "【测试】警报通道验证(红色) —— 点「已处理」清除"
+    return alert_center.ALERTS.raise_alert(
+        level=level, code=body.code or "test", source="manual", arm="armleft",
+        title="测试信号", message=msg)
+
+
+@app.post("/api/alerts/webhook")
+def alerts_webhook(body: InterventionHookBody):
+    try:
+        url = alert_center.ALERTS.set_webhook(body.webhook_url or "")
+    except (ValueError, OSError) as e:
+        raise _err(str(e), 400)
+    return {"ok": True, "webhook_url": url}
 
 
 @app.post("/api/intervention/ack")
@@ -3285,7 +3417,10 @@ def flow_cutter_cmd(body: FlowCutterCmdBody):
                         "push", "push_lift_down", "push_lift_up",
                         "valve_on", "valve_off"):
         raise _err(_CUTTER_CMD_HELP, 400)
-    if body.cmd not in ("status", "stop"):
+    if body.cmd not in ("status", "stop") and not _FLOW.cutter_manual_ok():
+        # 运行中一律拒绝 —— 例外(2026-12-09): 流水线正因裁剪机构故障**挂起等人工**
+        # 时放行(cutter_manual_ok: 那一刻没有任何流水线线程在给机构发指令)。
+        # 人工恢复机构全靠这些按钮,不放行就只能停流水线重来
         _flow_guard_moving()
     flow = _cutter_flow_of_active_cfg()
     try:
@@ -3644,6 +3779,60 @@ async def flow_align_fix(body: FlowAlignBody):
         raise _err(str(e), 400)
 
 
+def _cutter_preflight() -> dict:
+    """裁剪机构启动前预检 + 自动归位(2026-12-09): 控不了就拦在这一步,
+    机械臂一步不动;能控但推杆/升降不在原位就先归位再开跑(细节见
+    cutter_client.preflight)。裁剪方案未启用或 SIM 时空操作。
+    预检不过抛 ValueError(流水线入口转 HTTP 错误,协作线程转"启动失败"
+    暂停);返回值的 notes 由调用方在启动后写进运行日志。"""
+    try:
+        ccfg = flow_store.load_config().get("cutter") or {}
+        pf = cutter_client.preflight(ccfg)
+    except Exception as e:                                   # noqa: BLE001
+        raise ValueError(f"裁剪机构预检出错: {e!r}") from e
+    for n in pf.get("notes") or []:
+        print(f"[flow] 裁剪预检: {n}", flush=True)           # → webapp.log
+    if not pf.get("ok"):
+        raise ValueError("裁剪机构预检未通过: "
+                         + ";".join(pf.get("missing") or ["未知原因"]))
+    return pf
+
+
+def _flow_start_blocked(reason: str, restart: dict) -> None:
+    """流水线启动被裁剪机构预检拦下(flow_start): 除了报 400,发一条带
+    「重新启动流水线」入口的警报(横幅 + webhook,告警中心 2026-12-09)——
+    处理完在横幅上点一下,按这次的参数把启动流程再走一遍(会重新预检)。"""
+    alert_center.ALERTS.raise_start_blocked(
+        code="cutter_unreachable", reason=reason,
+        message=("裁剪机构不可控,流水线未启动(机械臂未动) —— "
+                 f"{reason}。检查 Jetson 上的 ws_control 是否在跑、驱动器供电、"
+                 "网线;处理完点「重新启动流水线」(会重新预检)"),
+        restart=restart)
+
+
+def _flow_restart_from_alert(sig: dict, note: str = "") -> dict:
+    """告警中心放行 owner=flow_restart 的信号(启动被拦 → 处理完点「重新启动」):
+    把 /api/flow/start 那套流程按信号的启动参数原样再走一遍 —— 直接调端点
+    函数,前置检查/预检/协作互锁/相机交棒一个不少,不另抄一份。"""
+    body = FlowStartBody(**((sig.get("extra") or {}).get("restart") or {}))
+    if _MAIN_LOOP is None:
+        return {"ok": False, "resumed": False, "note": "主事件循环未就绪,无法重新启动"}
+    fut = asyncio.run_coroutine_threadsafe(flow_start(body), _MAIN_LOOP)
+    try:
+        out = fut.result(timeout=120.0)        # 含预检归位与相机预热
+    except HTTPException as e:
+        return {"ok": False, "resumed": False, "note": f"仍未启动: {e.detail}"}
+    except Exception as e:                                    # noqa: BLE001
+        return {"ok": False, "resumed": False,
+                "note": f"仍未启动: {type(e).__name__}: {e}"}
+    alert_center.ALERTS.clear(signal_id=sig.get("id"), by="restart", force=True,
+                              note="已重新启动流水线", why="restarted")
+    return {"ok": True, "resumed": True, "note": "流水线已重新启动", "flow": out}
+
+
+alert_center.ALERTS.register_resumer("flow_restart", _flow_restart_from_alert)
+
+
 @app.post("/api/flow/start")
 async def flow_start(body: FlowStartBody):
     global _PICK_JOB
@@ -3654,6 +3843,18 @@ async def flow_start(body: FlowStartBody):
     robot = None if cut_test else _pick_robot()
     if _PICK_JOB is not None and not _PICK_JOB._done:
         raise _err("一步到位任务运行中,先停止再启动流水线", 409)
+    try:
+        # 裁剪机构预检 + 不在位先归位: 控不了就拦在这, 臂一步都不动
+        pf = await _call(_cutter_preflight)
+    except ValueError as e:
+        # 预检没过(连不上/无应答/归不了位): 除了报错,发一条带「重新启动」入口的
+        # 警报(横幅 + webhook)—— 处理完在横幅上点一下,就按这次的参数重新启动
+        # (会重做预检)。告警中心,2026-12-09
+        _flow_start_blocked(str(e), restart={
+            "step_mode": body.step_mode, "arms": body.arms,
+            "rounds": body.rounds,
+            "valve_real": bool(body.valve_real) and cut_test})
+        raise _err(str(e), 400)
     if body.arms not in ("right", "cutter"):
         # 同进程两个深度客户端会抢同一台相机的租约(hub 一相机一租约):
         # 物料检测页若还持着左相机会话,流水线启动预热必失败(503)。
@@ -3667,6 +3868,8 @@ async def flow_start(body: FlowStartBody):
         raise _err(str(e), 400)
     except DepthError as e:
         raise _err(f"相机会话建立失败: {e}", 503)
+    for n in pf.get("notes") or []:         # 归位了什么, 写进这册运行日志
+        _FLOW.note(f"裁剪预检: {n}")
     return out
 
 
@@ -3781,9 +3984,14 @@ def _tour_start_flow(rounds: int) -> dict:
     if int(rounds) <= 0:
         # 硬闸: 流水线自己的语义里 rounds=0/None = 连续不限轮,0 绝不能传下去
         raise RuntimeError("每站流水线轮次为 0(只到位不跑流水线),不应启动流水线")
+    # 裁剪机构预检 + 不在位先归位(与流水线页 ▶ 同一道, 2026-12-09): 不过
+    # 抛 ValueError,由协作线程当"流水线启动失败"暂停;底盘已到站、臂还没动
+    _cutter_preflight()
     _PICK_PROVIDER.shutdown()
+    # auto_restart=False: 协作里启动被裁剪机构拦下时只发警报,横幅上不给「重新启动」
+    # (那会绕开协作编排;协作页自己的"重跑本站流水线"才是正路)
     return _FLOW.start(STATE.robot, step_mode=False, only=None,
-                       rounds=int(rounds))
+                       rounds=int(rounds), auto_restart=False)
 
 
 def _tour_cancel_chassis():

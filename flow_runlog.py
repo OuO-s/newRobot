@@ -167,7 +167,8 @@ _KIND_CN = {"action": "动作", "move": "运动段", "cycle": "循环",
             "startup_fix": "启动定标", "action_skip": "动作跳过",
             "startup_share": "启动误差共享", "startup_wait": "校准等待",
             "intervention": "人工干预", "manual_wait": "等人工确认",
-            "manual_resume": "人工确认继续"}
+            "manual_resume": "人工确认继续",
+            "alert_warn": "预警"}       # 2026-12-09: 不停机的预警(料量不足等)
 
 _CUT_CN = {"lift_home": "升降回零", "lift_mid": "升降→中间",
            "push1": "推①剪切", "push2": "推②剪切·升"}
@@ -177,7 +178,7 @@ _SCOPES = {
                  "gate_fix", "gate_result", "gate_fail", "scan", "vacuum",
                  "handoff", "start", "stop", "abort", "arm_end",
                  "cutter", "round", "pipeline", "intervention",
-                 "manual_wait", "manual_resume"),
+                 "manual_wait", "manual_resume", "alert_warn"),
     "cycles": ("cycle", "round"),
     "actions": ("action", "cycle", "vacuum", "gate_result", "cutter",
                 "round"),
@@ -609,13 +610,30 @@ def _row(r: dict) -> list:
         detail = (f'{b.get("label") or "?"} aim={r.get("aim_mm")}mm '
                   f'{r.get("message") or r.get("reason") or ""}')
     elif k == "manual_wait":
-        name = f'挂起等人工#{r.get("signal_id")} 袋{r.get("label")}'
+        # 2026-12-09 起挂起不止"袋不可达"一种(无可吸目标/裁剪机构/电磁阀…):
+        # 有袋标号点名袋,否则用标题
+        name = (f'挂起等人工#{r.get("signal_id")} 袋{r.get("label")}'
+                if r.get("label") else
+                f'挂起等人工#{r.get("signal_id")} {r.get("title") or r.get("key") or ""}')
         status = "流水线暂停"
-        detail = f'袋 {r.get("label")} 直线规划不出: {r.get("reason")}'
+        detail = ((f'袋 {r.get("label")} ' if r.get("label") else "")
+                  + str(r.get("reason") or ""))
     elif k == "manual_resume":
+        # action = 放行后做什么: skip 跳过这袋 / rescan 重扫 / retry 重发该步 /
+        # continue 确认机构到位后继续 / restart
+        act = {"skip": "跳过这袋", "rescan": "重新扫描", "retry": "重发这一步",
+               "continue": "确认已处理后继续", "restart": "重新启动"}.get(
+                   str(r.get("action") or ""), "继续")
         name = "人工确认继续"
-        status = "跳过这袋"
-        detail = f'袋 {r.get("label")} 本次运行不再吸: {r.get("reason")}'
+        status = act
+        detail = ((f'袋 {r.get("label")} ' if r.get("label") else
+                   f'{r.get("title") or r.get("key") or ""} ')
+                  + str(r.get("reason") or "") + (f'  备注: {r.get("note")}'
+                                                   if r.get("note") else ""))
+    elif k == "alert_warn":
+        name = "⚠ 预警"
+        status = str(r.get("code") or "")
+        detail = str(r.get("message") or "")
     elif k == "vacuum":
         name = f'{r.get("event")}'
         dur = r.get("duration_s")
@@ -653,7 +671,9 @@ _ARM_STEPS = {
         ("$cut_home", ("cutter_home",)),
         ("$wait", ("wait_empty", "wait_center", "cutter_wait_push1",
                    "cutter_wait_push2", "wait_pbvs_share", "wait_pbvs_cal",
-                   "wait_manual_check")),      # 袋不可达·挂起等人工确认
+                   "wait_manual_check",      # 袋不可达·挂起等人工确认
+                   "wait_no_target",         # 没有可吸目标·挂起等补料
+                   "wait_alert")),           # 裁剪机构/电磁阀故障·挂起等人工
         ("$pick", ("scan", "rescan", "pick_hover", "pick_descend",
                    "pick_press", "pick_grab", "pick_lift",
                    "pick_retreat")),

@@ -45,6 +45,33 @@ class CutterAborted(CutterError):
     """等待动作完成期间流水线被软停/停线 —— 转成 _Abort,不算失败。"""
 
 
+class CutterStall(CutterError):
+    """推杆去程没推到左限位(丢步/被卡),且没救回来(2026-12-09)。
+    驱动器是开环步进(OL57-R 无编码器): 负载超过该转速下的力矩就丢步, 把脉冲发完
+    "自然停", 自己不知道。Jetson 收到去程"没到左限位"会先降速重推一次。
+    属性(挂起/恢复机制用):
+      lift_moved   False = Jetson 新版: 重推仍不到 → 抛出时**推杆已自动回原位、
+                   本轮升降腿没执行**(推①后托盘仍在中间点 / 推②后托盘仍在最低点),
+                   「继续」重发这一推即可;
+                   True  = Jetson 旧版(网页侧兜底识别): 联动已走完, 升降已动过
+      retry_speed  重推用的速度 r/min(旧版 None)
+      raw          Jetson 的 done 回包"""
+
+    def __init__(self, msg: str, *, lift_moved: bool,
+                 retry_speed=None, raw: dict | None = None):
+        super().__init__(msg)
+        self.lift_moved = bool(lift_moved)
+        self.retry_speed = retry_speed
+        self.raw = raw
+
+
+# Jetson 新版去程腿 error 时 why 里必含这几个字(见 ws_control.py STALL_WHY)
+STALL_WHY_MARK = "没到左限位"
+# 重推速度百分比的允许范围、推速配 0 时 Jetson 的默认推速(与 flow_store 同值)
+RETRY_PCT_MIN, RETRY_PCT_MAX = 10.0, 100.0
+JETSON_PUSH_SPEED = 1200.0
+
+
 # 每条腿怎么停的中文分型(排障用,与 Jetson 端 ws_test_client 一致)
 LEG_CN = {
     "limit_neg": "撞负向限位钉停(左/下)",
@@ -60,8 +87,15 @@ LEG_CN = {
 
 
 def _legs_cn(done: dict) -> str:
-    return " ".join(f"{l.get('leg')}:{LEG_CN.get(l.get('result'), l.get('result'))}"
-                    for l in done.get("legs", [])) or "?"
+    out = []
+    for l in done.get("legs", []):
+        s = f"{l.get('leg')}:{LEG_CN.get(l.get('result'), l.get('result'))}"
+        if l.get("why"):
+            s += f"({l['why']})"                       # Jetson 给的原因(未启动/丢步…)
+        elif l.get("retry") and l.get("result") in ("limit_neg", "limit_pos"):
+            s += "(降速重推到位)"
+        out.append(s)
+    return " ".join(out) or "?"
 
 
 class CutterWS:
@@ -447,11 +481,58 @@ class CutterFlow:
         return float(self.cfg.get("valve_timeout_s", 8.0))
 
     def _check(self, done: dict, what: str) -> dict:
+        self._stall_guard(done)            # 去程丢步(没到左限位)→ CutterStall, 先于通用判定
         if not done.get("ok", False):
             raise CutterError(f"裁剪[{what}] 未安全完成: {_legs_cn(done)}"
                               f"(raw={done})")
         self.log(f"裁剪[{what}] 完成 {done.get('ms')}ms · {_legs_cn(done)}")
         return done
+
+    def _stall_guard(self, done: dict) -> None:
+        """推杆去程腿没到左限位 → 抛 CutterStall(2026-12-09)。开环驱动器把脉冲发完
+        "自然停"= 丢步/被卡/左限位没触发, 流水线原先当成功接着走(12-08 有 9 次没推到底)。
+          Jetson 新版: 已降速重推仍不到 → 腿是 error + why → CutterStall(lift_moved=False);
+                       重推到位(done.retried.ok) → 不抛, 记一行 ⚠
+          Jetson 旧版: ok=True 但去程腿是 position → CutterStall(lift_moved=True)
+        只看去程腿(push_left / left): 升降腿的 position 是触发后读早了的误标, 不算。"""
+        legs = done.get("legs") or []
+        fix = ("请检查推剪处是否卡料、托盘上的料是否端正, 清除后点「继续」重发这一推")
+        for leg in legs:
+            if not isinstance(leg, dict) or leg.get("leg") not in ("push_left", "left"):
+                continue
+            res = leg.get("result")
+            rt = leg.get("retry") if isinstance(leg.get("retry"), dict) else None
+            if res == "error" and STALL_WHY_MARK in str(leg.get("why") or ""):
+                rs = (rt or {}).get("speed")
+                raise CutterStall(
+                    f"推杆去程没到左限位(丢步或被卡), 降速 {rs if rs is not None else '?'} r/min "
+                    f"重推仍未到 —— 推杆已回原位、本轮升降没动。{fix}",
+                    lift_moved=False, retry_speed=rs, raw=done)
+            if res == "position" and done.get("ok", False):
+                raise CutterStall(
+                    "推杆去程没到左限位(丢步、被卡或左限位没触发), 脉冲走完仍没推到底"
+                    f" —— 本轮联动已走完(推杆已回原位, 升降已动)。{fix}",
+                    lift_moved=True, retry_speed=None, raw=done)
+        rt = done.get("retried")
+        if isinstance(rt, dict) and rt.get("ok"):
+            self.log(f"⚠ 推杆去程第一次没到左限位, 已降速 {rt.get('speed')} r/min "
+                     "重推到位 —— 剪切阻力偏大或推速偏高, 建议把推速降到 1200 左右")
+
+    def _retry_speed(self):
+        """去程丢步后的重推速度 r/min = 推速 × cfg.retry_speed_pct(推速配 0 时按 Jetson
+        默认 1200)。百分比没配/不合法, 或算出来不在 10~3000 → None(不带, Jetson 用
+        自己的默认 = 原速的 50%)。"""
+        raw = self.cfg.get("retry_speed_pct")
+        if raw is None:
+            return None
+        try:
+            pct = float(raw)
+        except (TypeError, ValueError):
+            return None
+        if not (RETRY_PCT_MIN <= pct <= RETRY_PCT_MAX):
+            return None
+        v = int(round((self._push_speed() or JETSON_PUSH_SPEED) * pct / 100.0))
+        return v if 10 <= v <= 3000 else None
 
     def _sim_sleep(self, what: str, s: float):
         self.log(f"裁剪[SIM][{what}] 模拟执行 {s:g}s")
@@ -600,6 +681,9 @@ class CutterFlow:
         spd = self._push_speed()
         if spd is not None:
             args["speed"] = spd
+        rspd = self._retry_speed()            # 去程丢步后的重推速度(2026-12-09; 旧版 Jetson 忽略)
+        if rspd is not None:
+            args["retry_speed"] = rspd
         if lift_dir is not None:              # 带升降腿才带升降速度(2026-11-26)
             lv = self._lift_speed
             if lv is not None:
@@ -620,6 +704,9 @@ class CutterFlow:
         spd = self._push_speed()
         if spd is not None:
             args["speed"] = spd
+        rspd = self._retry_speed()            # 去程丢步后的重推速度(2026-12-09; 旧版 Jetson 忽略)
+        if rspd is not None:
+            args["retry_speed"] = rspd
         if lift_dir is not None:              # 带升降腿才带升降速度(2026-11-26)
             lv = self._lift_speed
             if lv is not None:
@@ -647,3 +734,145 @@ def probe(url: str, timeout: float = 2.0) -> dict:
         return ws.status(url, timeout=timeout)
     finally:
         ws.close()
+
+
+# ============================================================
+# 启动前预检 + 自动归位(2026-12-09)
+# ============================================================
+PF_TRIES = 3        # 一条归位指令最多发几次(原因见 _home_to_limit)
+
+
+def _leg_of(done: dict, name: str) -> dict:
+    for leg in done.get("legs") or []:
+        if isinstance(leg, dict) and leg.get("leg") == name:
+            return leg
+    return {}
+
+
+def _home_to_limit(flow: CutterFlow, cmd: str, args: dict, leg: str,
+                   what: str, want: str = "limit_pos") -> dict:
+    """发一条「走到限位钉停」的指令,直到那条腿真以限位停为止,返回 done。
+    指令失败/超时/通讯丢失,或几次后仍不是限位停 → 抛 CutterError。
+
+    为什么要重发: Jetson 握手后 ~1-3ms 就读状态字(2026-11-26 串口提速后
+    没了旧版每条事务自带的 100ms 等待),驱动器还没置「运行中」时会把刚
+    触发的这条腿记成 position(走完脉冲自然停),而电机其实在走 —— 12-09
+    日志实证: 起点不在限位开关上的腿,头一下 128ms 就被记成走完。
+    此时再发同一条指令: 驱动器按手册「定位运动执行时忽略新指令」,Jetson
+    端会一路等到前一段运动在限位上钉停,腿结果就是真的限位停。"""
+    last: dict = {}
+    for _ in range(PF_TRIES):
+        tmo = flow._t_lift if cmd == "lift" else flow._t_push
+        last = flow.ws.run(flow.url, cmd, tmo, args)
+        res = _leg_of(last, leg).get("result")
+        if res == want:
+            return last
+        if res != "position":        # error / comms / timeout / aborted / 没这条腿
+            break
+    raise CutterError(f"裁剪[{what}] 没能到位: {_legs_cn(last)}"
+                      f"(raw={last})")
+
+
+def preflight(cfg: dict | None, log=None) -> dict:
+    """流水线启动前的裁剪机构预检 —— 连得上 ≠ 控得了,所以每一步都拿真机
+    的回包作数;任何一步不过都不再发后续运动。
+
+      ① 连 ws 查 status      连不上/无应答 → 阻断
+      ② 机构正忙             → 阻断(等上一条手动指令结束)
+      ③ 驱动器在不在总线上    状态包里升降位置读得到才算通: USB-485 掉线后
+                              句柄失效、驱动器没电时 ws 照样应答,只是读不到
+                              位置 —— 旧前置只连 ws,所以流水线会跑起来、到
+                              裁剪那一步才报控不了
+      ④ 推杆回原位           发 push mode=right(回右限位): 同时是推杆驱动器
+                              「能不能控」的实测。已在原位时被限位挡住不动,
+                              ~0.1s 回 limit_pos
+      ⑤ 升降回原位           status 说不在最高点才发 lift up(撞上限位钉停)
+      ⑥ 复核一次 status
+    返回 {"ok", "missing": [阻断原因...], "notes": [做了什么...], "ms"}。
+    裁剪方案未启用 / SIM → ok 且 notes 说明跳过(不连真机)。"""
+    cfg = cfg or {}
+    out = {"ok": True, "missing": [], "notes": []}
+    if not cfg.get("enabled"):
+        return out
+    url = cfg.get("ws_url") or "ws://172.28.31.127:8765"
+    if cfg.get("sim"):
+        out["notes"].append("裁剪机构 SIM 模式: 预检跳过(不连真机)")
+        return out
+    flow = CutterFlow(cfg, log=log)
+    t0 = time.time()
+
+    def _fin() -> dict:
+        out["ms"] = round((time.time() - t0) * 1000)
+        out["ok"] = not out["missing"]        # 有阻断原因就不算通过
+        return out
+
+    try:
+        # ①②
+        try:
+            st = flow.status()
+        except CutterError as e:
+            out["missing"].append(
+                f"裁剪机构连不上或无应答: {e} —— 检查 Jetson({url}) 上 "
+                "ws_control.py 是否在跑")
+            return _fin()
+        if st.get("busy"):
+            out["missing"].append("裁剪机构有动作正在进行(上一条手动指令没结束?)"
+                                  " —— 等它结束再启动")
+            return _fin()
+        # ③
+        lift = st.get("lift")
+        if not isinstance(lift, dict):
+            out["missing"].append(
+                "裁剪机构驱动器无应答(ws 通,但状态包里没有升降位置) —— "
+                "485 串口异常或驱动器没应答: 查机构电箱供电/急停/485 线,"
+                "或重启 Jetson 的 ws-control")
+            return _fin()
+        if lift.get("pos") is None:
+            out["missing"].append(
+                "裁剪机构驱动器无应答(ws 通,但读不到升降位置) —— 查机构"
+                "电箱供电/急停/485 线,或重启 Jetson 的 ws-control")
+            return _fin()
+        # ④ 推杆回原位(= 推杆驱动器可控性实测)
+        args = {"mode": "right"}
+        spd = flow._push_speed()
+        if spd is not None:
+            args["speed"] = spd
+        try:
+            d = _home_to_limit(flow, "push", args, "right", "推杆回原位")
+        except CutterError as e:
+            out["missing"].append(f"推杆不可控: {e}")
+            return _fin()
+        moved = _leg_of(d, "right").get("pulses")
+        if moved is None or abs(int(moved)) < 200:
+            out["notes"].append("推杆在原位(右限位),未动")
+        else:
+            out["notes"].append("推杆不在原位,已自动回到右限位"
+                                f"(走了 {abs(int(moved))} 脉冲)")
+        # ⑤ 升降回原位
+        if lift.get("at_top"):
+            out["notes"].append("升降在最高点,未动")
+        else:
+            try:
+                _home_to_limit(flow, "lift", flow._lift_args("up"), "up",
+                               "升降回最高点")
+            except CutterError as e:
+                out["missing"].append(f"升降不可控: {e}")
+                return _fin()
+            out["notes"].append("升降不在最高点,已自动升到最高(撞上限位钉停)")
+        # ⑥
+        try:
+            st2 = flow.status()
+        except CutterError as e:
+            out["missing"].append(f"归位后复核状态失败: {e}")
+            return _fin()
+        l2 = st2.get("lift")
+        if not isinstance(l2, dict) or l2.get("pos") is None:
+            out["missing"].append("归位后复核: 驱动器又读不到了(通讯不稳) —— "
+                                  "稍候再启动;反复出现查 485 线/USB 转换器")
+            return _fin()
+        if not l2.get("at_top"):
+            out["notes"].append("复核时升降上限位读数为未到位(与归位结果矛盾)"
+                                " —— 流程轮首还会再回零一次,留意升降台高度")
+        return _fin()
+    finally:
+        flow.close()

@@ -447,10 +447,13 @@ if _p3.is_file():
     _c = flow_store._deep_merge(
         flow_store.DEFAULTS, json.loads(_p3.read_text(encoding="utf-8")))
     _c["cutter"]["sim"] = True
+    # 12-09: 真实方案里这一项早已勾上 —— 用例要验的是"未勾时出什么提示",显式置False
+    # 再测,不依赖用户配置当前的状态
+    _c["gate"]["left_wait_cal"] = False
     _w = flow_store.readiness(_c)["warnings"]
     _c["gate"]["left_wait_cal"] = True
     _w2 = flow_store.readiness(_c)["warnings"]
-    report("R8 真实流水线3 配置: 现状出『同时动作』提示;勾上后出『已启用』",
+    report("R8 真实流水线3 配置: 未勾出『同时动作』提示;勾上后出『已启用』",
            has(_w, "同时动作") and has(_w2, "已启用") and not has(_w2, "同时动作"))
 else:
     report("R8 真实流水线3 配置", True, "SKIP: 无该方案文件")

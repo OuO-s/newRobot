@@ -237,6 +237,7 @@ $ crontab -l
 - `GET /api/flow/logs/preview?start=&end=` — 运行报告(按时间段聚合成轮次 × A/B 大步,含每轮/累计/平均耗时;start/end 支持 `YYYY-MM-DD[ HH:MM[:SS]]`,缺省=当天;流水线在跑时末轮标"进行中")
 - `GET /api/flow/logs/export?start=&end=` — 运行报告导出 CSV(与预览同口径,中文表头 + 每轮小计 + 总计,UTF-8 BOM,Excel 直开;网页『📈 运行报告』同款)
 - `GET/POST /api/tour/*` — 底盘流水线协作:`status` / `config` / `readiness` / `pose/{record,play,clear}` / `start` / `pause` / `terminate` / `resume {action}` / `logs`、`logs/download`、`logs/export_all`(编排与互锁在后端,浏览器关掉也继续跑;详见 `doc/底盘流水线协作_使用与排障_2026-12-01.md`)
+- `GET /api/alerts` / `POST /api/alerts/{resume,ack,test,webhook}` — **告警中心**(2026-12-09): 全系统警报 + 暂停/恢复。流水线遇到外部问题(箱里没料、裁剪机构连不上/故障、电磁阀失败…)不再报错停线,而是**暂停 + 警报**,处理后 `resume` 放行接着跑;料量不够会提前黄色预警(不停机)。`GET /api/health` 另带 `alerts` 摘要。旧的 `/api/intervention*` 与 `/api/flow/manual_check/resume` 仍可用(详见 `doc/告警中心_暂停与恢复_使用及接口_2026-12-09.md`)
 
 ## 流水线运行日志与节拍测算(logs/flow/)
 

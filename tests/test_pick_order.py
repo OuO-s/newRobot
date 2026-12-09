@@ -8,8 +8,9 @@
 2) 物料检测页 PickJob: 直达规划不出 → 不退回分段走廊、零运动、发人工干预
    信号并点名哪一袋;干跑不发;
 3) 流水线 ArmLoop.scan_and_pick: 队首=最高层最右袋;规划不出 → 不停线:
-   发信号并挂起等人工,确认后跳过这袋(按位置记)、重扫吸下一袋;全部跳过
-   才停线;软停可打断挂起;不走走廊;运动后失败不被误判成不可达;
+   发信号并挂起等人工,确认后跳过这袋(按位置记)、重扫吸下一袋;能吸的都跳过 /
+   重扫没检到目标 → 也是挂起(2026-12-09,原先是停线);软停可打断挂起;不走
+   走廊;运动后失败不被误判成不可达;
 4) intervention.HUB / HTTP 接口 / pick 配置项 / 运行日志导出。
 不连机器人/相机。用法: /usr/bin/python3 -I tests/test_pick_order.py"""
 import copy
@@ -540,7 +541,8 @@ def _run_flow(scans, cfg, emit, *, plan_fail=None, move_fail=None,
 
 def t_flow_hold():
     """流水线里队首规划不出: 臂不动 → 发信号 → 挂起(轮次不丢)→ 人工确认
-    → 跳过这袋、重扫、吸下一袋;软停可打断;能吸的都跳过了才停线。"""
+    → 跳过这袋、重扫、吸下一袋;软停可打断;能吸的都跳过 / 重扫没目标 → 同样
+    挂起等人工(2026-12-09)。"""
     hub = intervention.InterventionHub(config_path=Path("/nonexistent/iv.json"))
     seen = []
 
@@ -582,14 +584,23 @@ def t_flow_hold():
     check("挂起: runner.status 透出 manual_check(前端/外部系统据此给「继续」)",
           (snap.get("status") or {}).get("manual_check", {}).get("label") == TOP,
           str((snap.get("status") or {}).get("manual_check")))
-    check("挂起: 发 1 条信号 —— 来源 flow、带 hold/继续接口、文案说明已暂停",
-          len(seen) == 1 and seen[0]["source"] == "flow"
-          and seen[0]["bag"]["label"] == TOP
-          and seen[0]["extra"] == {"hold": True,
-                                   "resume_api": "/api/flow/manual_check/resume"}
-          and "流水线已暂停" in seen[0]["message"]
-          and TOP in seen[0]["message"] and "IK failed" in seen[0]["reason"],
-          str(seen))
+    alarms = [kw for kw in seen if kw.get("level", "alarm") == "alarm"]
+    warns = [kw for kw in seen if kw.get("level") == "warn"]
+    check("挂起: 发 1 条警报 —— 来源 flow、带 hold/继续接口/action=skip、文案说明已暂停",
+          len(alarms) == 1 and "key" not in alarms[0]      # 挂起警报不带 key: 每次都是新信号
+          and alarms[0]["source"] == "flow"
+          and alarms[0]["bag"]["label"] == TOP
+          and alarms[0]["extra"] == {"hold": True,
+                                     "resume_api": "/api/alerts/resume",
+                                     "action": "skip"}
+          and "流水线已暂停" in alarms[0]["message"]
+          and TOP in alarms[0]["message"] and "IK failed" in alarms[0]["reason"],
+          str(alarms))
+    check("确认后: 箱里只剩 1 袋、连续模式本轮剩余+下一轮要 2 袋 → 1 条料量预警(不停机)",
+          len(warns) == 1 and warns[0]["key"] == "pick_low_material"
+          and warns[0]["code"] == "pick_low_material"
+          and "料量预警" in warns[0]["message"]
+          and "可吸 1 袋" in warns[0]["message"], str(warns))
     check("挂起: 放行回执 resumed + 标号", (snap.get("resume") or {}).get("resumed") is True
           and (snap.get("resume") or {}).get("label") == TOP, str(snap.get("resume")))
     check("确认后: 重扫 1 次(共 2 次扫描),吸的是下一袋 L2-2,真空 1 次",
@@ -652,31 +663,64 @@ def t_flow_hold():
           and not [1 for k, a, kw in r["rn"].runlog.events if k == "manual_resume"],
           f"{repr(r['err'])} {r['calls']}")
 
-    # ---- D. 能吸的都跳过了 → 才停线 ----
+    # ---- D. 能吸的都跳过了 → 挂起等人工(2026-12-09 起不再是停线) ----
+    #        这里模拟人工不处理、直接软停: _Abort,跳过表保留、没有真空
     seen.clear()
-    n = [0]
+    snap = {}
 
-    def resume_each(rn, lo, calls):
-        n[0] += 1
-        rn.resume_manual_check()
+    def stop_at_all_skipped(rn, lo, calls):
+        h = rn.manual_check_hold()
+        if h["key"] != "pick_no_target":
+            rn.resume_manual_check()             # 袋不可达的两次: 确认跳过
+            return
+        time.sleep(0.05)
+        snap.update(hold=dict(rn.manual_check_hold()), phase=lo.phase,
+                    sig=seen[-1], calls=list(calls), deferred=[
+                        d["label"] for d in rn.pick_deferred])
+        rn.abort_event.set()                     # 第三次: 人工不处理,软停
     r = _run_flow([ROWS], cfg, emit, plan_fail=lambda k: True,
-                  on_hold=resume_each)
-    check("全跳过: 两袋各挂起一次、各确认一次后停线(ValueError 点名已跳过的袋)",
-          n[0] == 2 and isinstance(r["err"], ValueError)
-          and TOP in str(r["err"]) and OTHER in str(r["err"])
-          and "重新启动" in str(r["err"]), f"n={n[0]} {repr(r['err'])}")
-    check("全跳过: 没有真空,跳过表 = [L1-11, L2-2]",
+                  on_hold=stop_at_all_skipped)
+    h, sig = snap.get("hold") or {}, snap.get("sig") or {}
+    check("全跳过: 两袋各挂起确认后 → 第 3 次挂起是『无可吸目标』(不再 ValueError 停线)",
+          isinstance(r["err"], flow._Abort) and not r["alive"]
+          and h.get("key") == "pick_no_target"
+          and h.get("code") == "pick_no_target"
+          and h.get("title") == "无可吸目标"
+          and h.get("resume_label") == "▶ 继续(重新扫描)",
+          f"{repr(r['err'])} h={h}")
+    check("全跳过: 警报点名已跳过的两袋,相位 wait_no_target",
+          sig.get("code") == "pick_no_target" and TOP in sig.get("message", "")
+          and OTHER in sig.get("message", "") and "已跳过" in sig.get("message", "")
+          and snap.get("phase") == "wait_no_target"
+          and (sig.get("extra") or {}).get("action") == "rescan", str(sig))
+    check("全跳过: 没有真空,软停后跳过表仍是 [L1-11, L2-2]",
           "vac" not in [c[0] for c in r["calls"]]
+          and snap.get("deferred") == [TOP, OTHER]
           and [d["label"] for d in r["rn"].pick_deferred] == [TOP, OTHER],
-          str(r["calls"]))
+          f"{r['calls']} {snap.get('deferred')}")
 
-    # ---- E. 人工把袋拿光了: 重扫无目标 → 停线,不让本轮空放 ----
+    # ---- E. 人工把袋拿光了: 重扫无目标 → 挂起等补料(不空放);软停可打断 ----
     seen.clear()
+    snap = {}
+
+    def stop_at_no_target(rn, lo, calls):
+        h = rn.manual_check_hold()
+        if h["key"] != "pick_no_target":
+            rn.resume_manual_check()             # 袋不可达那次: 确认 → 重扫
+            return
+        snap.update(hold=dict(h), sig=seen[-1], calls=list(calls))
+        rn.abort_event.set()                     # 箱空了人工不补料,软停
     r = _run_flow([ROWS, []], cfg, emit, plan_fail=lambda k: True,
-                  on_hold=lambda rn, lo, calls: rn.resume_manual_check())
-    check("重扫为空: 人工确认后箱里没袋了 → ValueError 停线,无真空",
-          isinstance(r["err"], ValueError) and "vac" not in [c[0] for c in r["calls"]]
-          and r["n_scans"] == 2, f"{repr(r['err'])} scans={r['n_scans']}")
+                  on_hold=stop_at_no_target)
+    sig = snap.get("sig") or {}
+    check("重扫为空: 人工确认后箱里没袋了 → 第 2 次挂起是『无可吸目标』(不再是 ValueError 停线)",
+          isinstance(r["err"], flow._Abort) and not r["alive"]
+          and r["n_scans"] == 2 and (snap.get("hold") or {}).get("key") == "pick_no_target",
+          f"{repr(r['err'])} scans={r['n_scans']} {snap.get('hold')}")
+    check("重扫为空: 警报说『请补料』、没有真空(不让本轮空放)",
+          sig.get("code") == "pick_no_target"
+          and "请补料" in sig.get("message", "")
+          and "vac" not in [c[0] for c in r["calls"]], str(sig))
 
     # ---- F. 重扫反映现场变化(确认后不沿用挂起前那份扫描) ----
     seen.clear()
@@ -697,13 +741,23 @@ def t_flow_hold():
           and r["calls"][1] == ("direct", aim_of(ROWS[1])), str(r["calls"]))
 
     # ---- G. 超水平行程护栏: 同"不可达"(挂起→确认→跳过),不试规划 ----
+    #        两袋都超并确认后 → 第 3 次挂起 = 无可吸目标(不再是停线)
     seen.clear()
     n = [0]
+    keys = []
+
+    def resume_until_no_target(rn, lo, calls):
+        n[0] += 1
+        keys.append(rn.manual_check_hold()["key"])
+        if keys[-1] != "pick_no_target":
+            rn.resume_manual_check()
+        else:
+            rn.abort_event.set()
     r = _run_flow([ROWS], dict(cfg, max_horiz_m=0.05), emit,
-                  on_hold=lambda rn, lo, calls: (n.__setitem__(0, n[0] + 1),
-                                                 rn.resume_manual_check()))
-    check("行程护栏: 超上限不试规划、挂起;两袋都超 → 各确认一次后停线",
-          r["calls"] == [] and n[0] == 2 and isinstance(r["err"], ValueError)
+                  on_hold=resume_until_no_target)
+    check("行程护栏: 超上限不试规划、挂起;两袋都超 → 各确认一次后挂起『无可吸目标』",
+          r["calls"] == [] and n[0] == 3 and isinstance(r["err"], flow._Abort)
+          and keys == ["bag_unreachable", "bag_unreachable", "pick_no_target"]
           and any("水平行程" in kw.get("reason", "") for kw in seen),
           f"calls={r['calls']} n={n[0]} {repr(r['err'])}")
 
@@ -929,9 +983,29 @@ def t_runlog_rows():
           and o_r[1] == "人工确认继续" and TOP in str(o_r[10]), f"{o_w} {o_r}")
     check("运行日志: 两个新类型进 timeline 导出范围",
           {"manual_wait", "manual_resume"} <= set(flow_runlog._SCOPES["timeline"]))
+    o_w2 = flow_runlog._row({"kind": "manual_wait", "arm": "armleft", "signal_id": 5,
+                             "key": "pick_no_target", "title": "无可吸目标",
+                             "reason": "检测为空"})
+    o_r2 = flow_runlog._row({"kind": "manual_resume", "arm": "armleft",
+                             "key": "cutter_fault", "title": "裁剪机构: 推①",
+                             "action": "retry", "reason": "timeout", "note": "已复位"})
+    o_a = flow_runlog._row({"kind": "alert_warn", "arm": "armleft",
+                            "code": "pick_low_material",
+                            "message": "料量预警: 箱内可吸 3 袋"})
+    check("运行日志: 不带袋标号的挂起用标题(无可吸目标/裁剪机构),action 译成中文",
+          o_w2[1] == "等人工确认" and "无可吸目标" in str(o_w2[4])
+          and o_r2[1] == "人工确认继续" and o_r2[9] == "重发这一步"
+          and "裁剪机构" in str(o_r2[10]) and "已复位" in str(o_r2[10]),
+          f"{o_w2} {o_r2}")
+    check("运行日志: 预警行(不停机)可读并进 timeline 导出范围",
+          o_a[1] == "预警" and o_a[9] == "pick_low_material"
+          and "料量预警" in str(o_a[10])
+          and "alert_warn" in flow_runlog._SCOPES["timeline"], str(o_a))
     ph = {p: i for i, (_, ps) in enumerate(flow_runlog._ARM_STEPS["armleft"]) for p in ps}
-    check("运行日志: 报告大步映射 —— 挂起归『等待』,重扫归『视觉吸取』",
+    check("运行日志: 报告大步映射 —— 挂起(含无可吸目标/机构故障)归『等待』,重扫归『视觉吸取』",
           ph.get("wait_manual_check") == ph["wait_empty"]
+          and ph.get("wait_no_target") == ph["wait_empty"]
+          and ph.get("wait_alert") == ph["wait_empty"]
           and ph.get("rescan") == ph["scan"])
 
 

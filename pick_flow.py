@@ -48,6 +48,7 @@ import json
 import math
 import threading
 import time
+import urllib.error
 import urllib.request
 from collections import deque
 
@@ -332,7 +333,10 @@ def order_bags(rows, flange_xy=None, layer_mm=25.0,
 
 
 def detect_via_pose_service(color_bgr, conf=0.5, timeout=30.0) -> dict:
-    """color 帧 → JPEG → POST :7100/detect → {detections, image_b64,...}。"""
+    """color 帧 → JPEG → POST :7100/detect → {detections, image_b64,...}。
+    检测服务没起/连不上/超时/回包坏了 → DepthError(2026-12-09): 扫描阶段的
+    "外部问题"统一用它表达 —— 流水线据此**暂停等人工**(修好检测服务后「继续」=
+    重扫),而不是当成未料异常直接停线;物料检测页照常报一句失败。"""
     ok, buf = cv2.imencode(".jpg", color_bgr,
                            [cv2.IMWRITE_JPEG_QUALITY, 90])
     if not ok:
@@ -342,8 +346,14 @@ def detect_via_pose_service(color_bgr, conf=0.5, timeout=30.0) -> dict:
                                  headers={"Content-Type":
                                           "application/octet-stream"},
                                  method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        payload = json.loads(r.read())
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            payload = json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        raise DepthError(f"检测服务返回错误 HTTP {e.code}") from e
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise DepthError(
+            f"检测服务无响应(127.0.0.1:{POSE_PORT},服务没起或超时): {e}") from e
     if not payload.get("ok"):
         raise DepthError(f"检测失败: {payload.get('error')}")
     return payload

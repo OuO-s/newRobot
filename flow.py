@@ -131,11 +131,13 @@ from collections import deque
 
 import numpy as np
 
+import alert_center
 import flow_runlog
 import flow_store
 import intervention
 import pick_store
 import speed_store
+import cutter_client
 from cutter_client import CutterAborted, CutterError, CutterFlow
 from cartesian import (cartesian_delta_move, plan_cartesian_path,
                        _R_to_quat as R_to_quat)
@@ -423,6 +425,43 @@ class FlowError(RuntimeError):
     """启动前置检查失败(消息面向用户)。"""
 
 
+class FlowStartBlocked(FlowError):
+    """启动被前置检查拦下、流水线没起来(2026-12-09)。拦下的是"裁剪机构连不上"
+    时 FlowRunner.start 已另发一条警报(手动启动的带「重新启动」入口)。"""
+
+    def __init__(self, msg: str, cutter: bool = False):
+        super().__init__(msg)
+        self.cutter = bool(cutter)      # True = 拦下的是裁剪机构(已另发警报)
+
+
+def _is_push_stall(err) -> bool:
+    """裁剪机构错误是不是"推杆去程没推到底"(cutter_client.CutterStall)。
+    按类名兜底: cutter_client 里这个类还没落盘/改了名也不报错。"""
+    cls = getattr(cutter_client, "CutterStall", None)
+    if isinstance(cls, type) and issubclass(cls, CutterError):
+        return isinstance(err, cls)
+    return type(err).__name__ == "CutterStall"
+
+
+def _cutter_stall(err) -> bool:
+    """"推杆去程没推到底"里**可以直接重发**的那一种(Jetson 降速重推后仍没到
+    左限位)。只认 lift_moved=False(Jetson 新版): 抛出时推杆已自动退回原位、本轮
+    联动的升降腿没执行、托盘上的料还在 —— 机构状态确定,「继续」直接重发那一推
+    即可,不用人工复位升降台。
+    lift_moved=True(Jetson 旧版的兜底识别: 联动已走完、升降已动过)= "这一推做完了
+    但没剪到底",不能当没发生过重发 —— 按普通故障走(人工确认后再继续),文案里
+    加一句 _stall_hint 提醒这一摞可能没剪透。"""
+    return _is_push_stall(err) and getattr(err, "lift_moved", None) is False
+
+
+def _stall_hint(err) -> str:
+    """走普通故障的"推杆没推到底"(升降已动过)的补充提示 —— 别写成"升降没动"。"""
+    if not _is_push_stall(err) or _cutter_stall(err):
+        return ""
+    return ("。⚠ 这是推杆去程没推到底(联动已走完、升降已动过): 这一摞可能没剪透,"
+            "请人工确认或补剪")
+
+
 # ===========================================================================
 # 相机会话池: 左臂扫描要深度(持有租约跨循环),对准测量只要彩色(免租约)
 # ===========================================================================
@@ -657,14 +696,17 @@ class ArmLoop:
             self.say(f"✗ 失败: {e}")
             self.runner.runlog.event("arm_end", self.arm, status="failed",
                                      error=str(e), pose=self._pose_snap())
-            self.runner.abort(str(e))               # 单臂失败 → 全线停
+            # 单臂失败 → 全线停。停线本身也发一条警报(横幅+webhook,2026-12-09):
+            # 人不在屏幕前也知道线停了;失败前已经为同一件事发过信号的(袋不可达·
+            # 深度基准护栏 PickUnreachableError.signal)不重复发
+            self.runner.abort(str(e), alarm=not getattr(e, "signal", None))
         except Exception as e:                      # noqa: BLE001
             self.set_phase("failed")
             self.error = f"{type(e).__name__}: {e}"
             self.say(f"✗ 异常: {self.error}")
             self.runner.runlog.event("arm_end", self.arm, status="failed",
                                      error=self.error, pose=self._pose_snap())
-            self.runner.abort(self.error)
+            self.runner.abort(self.error, alarm=True)
         finally:
             self.runner.handoff.exit_center(self.arm)
 
@@ -1755,7 +1797,9 @@ class ArmLoop:
         检测、不动臂、不吸真空,直接去 A2。A2 处的"放料"只是断真空指令,
         令牌/推杆/升降时序不变(裁剪方案靠断真空次数做料仓校验,不受影响)。
         关着时就是原来的 scan_and_pick 调用,行为逐位不变。
-        tag 只进日志(pick1/pick2/…),区分循环里的第几次吸取。"""
+        tag 只进日志(pick1/pick2/…),区分循环里的第几次吸取 —— 同时记在
+        _pick_tag 供料量预警算"本轮第几次吸取"(pick_material_need)。"""
+        self._pick_tag = tag
         if self.runner.cfg["arms"][self.arm].get("skip_pick"):
             self.say(f"视觉吸取已跳过({tag};左臂『跳过视觉吸取』已勾选)"
                      " —— 不检测不吸取,A1 到位后直接去 A2")
@@ -1823,14 +1867,93 @@ class ArmLoop:
             time.sleep(pcfg.get("settle_s", 0.5))   # A1 到位后稳一稳再取帧
         else:
             self.say("① 物料检测: 回扫描位 → 取帧 → YOLO+深度 → 基座系定位")
-        try:
-            out = scan_once(self.robot, self.runner.pick_adapter, pcfg,
-                            replay=not from_current, say=self.say)
-        except DepthError as e:
-            if rescan:
-                raise ValueError(f"人工确认后重扫: {e}(袋已被拿走/箱已空?)") from e
-            raise
+        # DepthError(没检到目标 / 取帧·深度会话 / 检测服务出错)原样上抛,由
+        # _scan_or_hold 接住转成"挂起等人工"(2026-12-09;此前重扫时这里转成
+        # ValueError 直接停线)。取帧在回放扫描位之后,抛出来时臂一定没在动。
+        out = scan_once(self.robot, self.runner.pick_adapter, pcfg,
+                        replay=not from_current, say=self.say)
         return out["rows"]
+
+    def _scan_or_hold(self, pcfg: dict, from_current: bool, rescan: bool) -> list:
+        """扫描,直到拿到可吸目标: 没检到 / 取帧·深度·检测服务出错 → **不停线**,
+        臂停在当前位(手上无料)挂起等人工,人工补料或修好相机后点「继续」→ 重扫。
+        还是没有就再挂起(每次都是新警报)。"""
+        while True:
+            try:
+                rows = self._scan_for_pick(pcfg, from_current, rescan=rescan)
+                why = "" if rows else "检测为空(或深度全部无效)"
+            except DepthError as e:
+                rows, why = [], str(e)
+            if rows:
+                return rows
+            self._hold_no_target(reason=why)
+            rescan = True
+
+    def _hold_no_target(self, *, reason: str = "",
+                        skipped: list | None = None, n_rows: int = 0) -> None:
+        """没有可吸的目标 —— 没检到袋,或检到的都是本次运行里人工确认跳过的袋:
+        臂不动、手上无料,流水线挂起 + 警报(不是报错终止,2026-12-09)。
+        skipped 给了(能吸的都跳过了): 人工处理后「继续」= 已跳过的袋全部重新尝试
+        再重扫(不这样的话重扫还是全跳过,等于死循环);没给(一袋都没有): 继续 = 重扫。"""
+        if skipped:
+            labels = "、".join(str(d.get("label") or "?") for d in skipped)
+            what = f"扫描到 {n_rows} 袋,本次运行能吸的都已跳过({labels})"
+            fix = ("请人工处理这些袋(摆到可吸的位置,或拿出料筐)后点继续 —— "
+                   "继续后已跳过的袋全部重新尝试,并重新扫描")
+        else:
+            what = "物料检测没有可吸的目标"
+            fix = ("请补料(或到『物料检测』页检查检测配置/光照/相机)后点继续 —— "
+                   "继续后将重新扫描,按顺序吸取")
+        self.say(f"⏸ {what}: 臂停在当前位、手上无料,流水线暂停等人工 —— {fix}")
+        # 箱空了/全跳过了: 之前那条"料量不足"的预警已被这条警报覆盖
+        self.runner.clear_warning("pick_low_material")
+        self.runner.hold(
+            self, key="pick_no_target", code="pick_no_target",
+            phase="wait_no_target", title="无可吸目标",
+            message=f"{what}: 流水线已暂停(臂停在当前位,手上无料) —— {fix}",
+            reason=reason, resume_label="▶ 继续(重新扫描)", fix=fix,
+            extra={"action": "rescan", "group": "pick_material"})
+        if skipped:
+            self.runner.pick_deferred.clear()
+            self.say("▶ 人工确认继续: 已跳过的袋全部重新尝试,重扫后按顺序吸")
+        else:
+            self.say("▶ 人工确认继续: 重新扫描料筐")
+
+    def _warn_low_material(self, n_avail: int):
+        """料量预警(2026-12-09,**不暂停**): 箱内可吸的袋数不够需求就提前知会,
+        好让人去备料。需求口径见 pick_material_need —— 有轮次 = 本次运行剩余全部,
+        连续 = 本轮剩余 + 下一轮。够了(或人工已补上)自动撤掉;同一时刻只有一条
+        (同 key 刷新,不刷屏)。只数"检到且没被跳过"的袋,不预判可达性。"""
+        d = self.pick_material_need()
+        if n_avail >= d["need"]:
+            self.runner.clear_warning("pick_low_material")
+            return None
+        short = d["need"] - n_avail
+        scope = (f"本次运行还需 {d['need']} 袋" if d["rounds_left"]
+                 else f"本轮剩余+下一轮需 {d['need']} 袋")
+        msg = (f"料量预警: 箱内可吸 {n_avail} 袋,{scope}(还差 {short} 袋)"
+               " —— 请准备补料(不暂停;吸完没料会暂停在那里等补料)")
+        self.say(f"⚠ {msg}")
+        return self.runner.warn(
+            key="pick_low_material", code="pick_low_material", arm=self.arm,
+            title="料量不足", message=msg,
+            reason=f"可吸 {n_avail} 袋 < 需求 {d['need']} 袋",
+            extra={"available": n_avail, "short": short, **d})
+
+    def pick_material_need(self) -> dict:
+        """本轮/本次运行的吸取需求(料量预警的口径):
+        per=每轮吸几次(裁剪方案 2:第①摞+第②摞;经典流程 1);idx=本次是本轮第几次;
+        need_this=含本次本轮还要吸几次;rounds_left=含本轮还剩几轮(None=连续不限轮);
+        need=要比较的需求数(有轮次=本次运行剩余全部所需;连续=本轮剩余+下一轮)。"""
+        per = 2 if self.runner.cutter_on() else 1
+        tag = str(getattr(self, "_pick_tag", "pick") or "pick")
+        idx = int(tag[4:]) if tag.startswith("pick") and tag[4:].isdigit() else 1
+        idx = max(1, min(idx, per))
+        left = (max(0, int(self.max_cycles) - int(self.cycles))
+                if self.max_cycles else None)
+        need = per - (idx - 1) + ((left - 1) * per if left else per)
+        return {"per": per, "idx": idx, "need_this": per - (idx - 1),
+                "rounds_left": left, "need": need}
 
     def _manual_check_skip(self, row: dict, aim, why: str) -> None:
         """这一袋直线规划不出(或超水平行程护栏): 臂不动 → 发人工干预信号
@@ -1842,8 +1965,7 @@ class ArmLoop:
         d = self.runner.defer_pick(row, why)
         self.say(f"▶ 人工确认继续: {d.get('label')} 本次运行不再吸,"
                  "重扫后按顺序吸下一袋")
-        self.runner.runlog.event("manual_resume", self.arm,
-                                 label=d.get("label"), reason=str(why))
+        # (manual_resume 事件由 FlowRunner.hold 放行时统一落,这里不再重复记)
 
     def _pick_candidate(self, pcfg: dict, row: dict, rows: list):
         """对一个候选袋: 算 aim → 护栏 → 直线到位。臂只在规划成功后才动。
@@ -1972,15 +2094,17 @@ class ArmLoop:
         整箱顺序(2026-12-04): scan_once 已按 层(上→下)·右→左·固定位号
         排好,队首 = 当前最高层最右一袋。队首直线规划不出 → 不停线: 臂
         不动,发人工干预信号并挂起,人工点「继续」后跳过这袋(本次运行内
-        按位置记住)、重扫、按顺序吸下一袋;能吸的都跳过了才停线。"""
+        按位置记住)、重扫、按顺序吸下一袋。
+
+        没有可吸目标(2026-12-09): 没检到袋 / 检到的都已被跳过 / 取帧·检测出错
+        —— 同样不停线: 挂起 + 警报,人工补料(或处理那些袋)后点「继续」重扫接着
+        吸(此前是 ValueError 直接停线)。料量不够本轮/本次运行所需 → 先出黄色
+        预警,不暂停(_warn_low_material)。"""
         pcfg = pick_store.load_config()
         if not from_current and not pcfg.get("scan_pose"):
             raise ValueError("左臂扫描位未示教 —— 请在『物料检测』页"
                              "『存当前为扫描位』")
-        rows = self._scan_for_pick(pcfg, from_current)
-        if not rows:
-            raise ValueError("物料检测未发现可吸取目标 —— 请补料,"
-                             "或到『物料检测』页检查检测配置/光照")
+        rows = self._scan_or_hold(pcfg, from_current, rescan=False)
         # ①+ 悬停位关节回放(不过 IK): 扫描位求视野、悬停位求吸取几何,
         # 料仓在工作空间边缘时二者不可兼得(2026-11-09 扫描位→袋的笛卡尔
         # IK 解分支翻转被 45° 护栏拒)。悬停位示教于袋上方·同解枝,
@@ -1998,16 +2122,19 @@ class ArmLoop:
             # 本次运行里人工确认跳过的袋(按位置记)不再吸
             cand = [r for r in rows if not self.runner.is_pick_deferred(r)]
             if not cand:
-                skipped = "、".join(str(d.get("label") or "?")
-                                   for d in self.runner.pick_deferred)
-                raise ValueError(f"扫描到 {len(rows)} 袋,本次运行能吸的都已跳过"
-                                 f"({skipped}) —— 请人工处理后重新启动流水线")
+                # 检到的袋全是本次运行里人工确认跳过的: 挂起等人工处理(不再是停线)
+                self._hold_no_target(reason="能吸的都已跳过",
+                                     skipped=list(self.runner.pick_deferred),
+                                     n_rows=len(rows))
+                rows = self._scan_or_hold(pcfg, from_current, rescan=True)
+                continue
+            self._warn_low_material(len(cand))
             ctx = self._pick_candidate(pcfg, cand[0], rows)
             if ctx is not None:
                 self._note_upright(cand[0])      # 颠倒袋? 记下 J7 转角给 A2
                 break
             # 有一袋挂起后人工确认了继续: 现场可能被动过,重扫再选下一袋
-            rows = self._scan_for_pick(pcfg, from_current, rescan=True)
+            rows = self._scan_or_hold(pcfg, from_current, rescan=True)
         aim_xy, aim_z, tgt_rpy = ctx["aim_xy"], ctx["aim_z"], ctx["tgt_rpy"]
         # ④ 下压(沿工具系 Z+/吸嘴轴向,与页面一致)
         press = float(pcfg.get("press_mm") or 0.0)
@@ -2649,6 +2776,110 @@ class ArmLoop:
                 self.say(f"◎ 已跑满 {self.max_cycles} 轮,自动停止")
                 return
 
+    # ------------------------------------------------ 裁剪机构故障: 暂停等人工
+    # 2026-12-09: 机构指令连不上/被拒/超时/未安全完成(CutterError)不再直接停线,
+    # 而是发警报并**挂起**等人工;处理完点「继续」,按各步的安排往下走(重发这一步 /
+    # 确认机构到位后继续)。原先这些地方一律抛错 → 全线停,手上吸着料、做到一半的
+    # 一轮全作废,处理完还得重新启动流水线。臂运动本身的失败不在此列(臂可能在
+    # 半路,恢复动作没法一概而论),仍是停线 —— 只是多发一条警报(flow_stopped)。
+    # 把升降台恢复到中间点的操作提示(按网页裁剪面板的按钮名),几处故障文案共用
+    LIFT_FIX = ("请用裁剪面板把升降台恢复到中间点: 先『⬆ 升到最高』再"
+                "『↡ 到中间点』,确认托盘上方无异物")
+    def _hold_cutter(self, *, what: str, err, fix: str, manual: bool = True,
+                     resume_label: str = "▶ 继续(重发这一步)",
+                     action: str = "retry", message: str | None = None) -> dict:
+        """裁剪机构出问题 → 挂起等人工(本线程阻塞,见 FlowRunner.hold)。
+        manual=True: 挂起期间放行网页裁剪手动面板(人工复位机构全靠它)—— 调用点
+        须保证此刻没有别的流水线线程在给机构发指令: 本编排里机构指令只来自左臂
+        主线程和三个后台线程(升降/推①/推②完成),各挂起点上它们都已收尾,或卡在
+        挂起期间不会触发的等待上(见各调用点注释)。"""
+        cut = self.runner.cutter
+        if message is None:
+            message = (f"裁剪机构 [{what}] 失败: {err} —— 流水线已暂停(臂停在当前位)。"
+                       f"{fix or '请到流水线页裁剪面板检查机构'}。"
+                       + ("处理完点「继续」: 将重发这一步" if action == "retry"
+                          else "处理完点「继续」"))
+        return self.runner.hold(
+            self, key="cutter_fault", code="cutter_fault", phase="wait_alert",
+            title=f"裁剪机构: {what}", message=message, reason=str(err),
+            resume_label=resume_label, fix=fix or "处理后点继续。",
+            extra={"action": action, "cutter_manual": manual},
+            check=(None if getattr(cut, "sim", False)
+                   else self._cutter_not_busy))
+
+    def _cutter_not_busy(self):
+        """放行前复核: 机构还在执行动作(多半是人工刚用面板发的)就不放行 ——
+        否则重发的那一步会被 Jetson 以 busy 拒掉,又挂起一次。状态查不到(还没
+        连上)不拦: 放行后那一步自己会失败、再挂起。"""
+        try:
+            if ((self.runner.cutter.status() or {}).get("busy")):
+                return "裁剪机构还有动作在执行: 等它停住(或先发全停)再点继续"
+        except Exception:                                   # noqa: BLE001
+            pass
+        return None
+
+    def _cutter_step(self, step: str, what: str, fn, *a, fix: str = "",
+                     cycle: int | None = None, **kw):
+        """本线程同步做的机构步(发指令并等完成),带故障挂起: fn 抛 CutterError
+        → 记账后挂起等人工,「继续」后**重发同一步**;又失败再挂起,直到成功或
+        人工停止(软停 → _Abort)。重发按新一次计时。
+        调用保持原形 self._cutter_aborted(fn, …, abort_cb=ab) —— 离线测试把
+        _cutter_aborted 换成不吃关键字的桩、机构替身也不带参数,别改形状。"""
+        while True:
+            t0 = time.time()
+            try:
+                out = self._cutter_aborted(fn, *a, **kw)
+            except CutterError as e:
+                self._cut_step(step, t0, cycle=cycle, ok=False, err=str(e))
+                self._hold_cutter(what=what, err=e, fix=fix)
+                continue
+            self._cut_step(step, t0, cycle=cycle)
+            return out
+
+    def _resolve_cutter_fault(self, box: dict) -> None:
+        """后台机构线程报上来的故障(box["err"] + box["fault"] 恢复办法)在这里
+        (主线程)挂起等人工;「继续」后按 fault 恢复:
+          fault["resume"]()  = 重做该步(推①受理等;又失败就再挂起)
+          没给 resume        = 人工已把机构恢复到位,流水线直接往下走(升降到位
+                              这类不重发 —— 升降指令是"从最高点降 N 圈",重发反而
+                              可能从错的位置往下走)"""
+        f = box.get("fault") or {}
+        act = f.get("resume")
+        while True:
+            self._hold_cutter(
+                what=f.get("what", "机构步"), err=box.get("err"),
+                fix=f.get("fix", ""), manual=f.get("manual", True),
+                action="retry" if act else "continue",
+                resume_label=("▶ 继续(重发这一步)" if act
+                              else "▶ 继续(机构已复位)"))
+            box.pop("err", None)
+            if act is None:
+                return
+            try:
+                act()
+                return
+            except CutterError as e:            # 重发又失败: 再挂起
+                box["err"] = e
+
+    def _wait_faultable(self, evt, box: dict) -> None:
+        """等后台机构线程交棒(_wait_evt);带回机构故障(CutterError 且带恢复
+        办法)时不直接停线 —— 挂起等人工,「继续」后恢复该步,再接着等。"""
+        while True:
+            try:
+                self._wait_evt(evt, box)
+                return
+            except CutterError:
+                if not box.get("fault"):
+                    raise                     # 不是机构步的故障(不该到这): 原样上抛
+                self._resolve_cutter_fault(box)
+
+    def _last_round_done(self, cyc: int | None = None) -> bool:
+        """左臂循环到这一轮之后就没有下一轮了(单臂测试/跑满轮次): 后台机构线程
+        之后再报错,不会再有主线程来接。"""
+        n = self.cycles if cyc is None else cyc
+        return bool(self.single_shot
+                    or (self.max_cycles and n >= self.max_cycles))
+
     def _loop_left_cutter(self):
         """裁剪机构版左臂循环(流水线3;2026-11-12 二次重排=左右臂完全
         独立,机构步全部并行化,左臂只在 A2 点2 等推杆):
@@ -2678,6 +2909,16 @@ class ArmLoop:
         hand = self.runner.handoff
         note = self.runner.note
         a2act = self.runner.cfg["arms"][self.arm]["actions"]["A2_place"]
+        # ── 机构故障的处理办法(2026-12-09,配合 _hold_cutter/_resolve_cutter_fault):
+        # 各点遇到 CutterError 不停线,挂起等人工;「继续」后 resume()=重做该步,
+        # 没给 resume=人工已把机构恢复到位、直接往下走。文案 = 横幅确认框里
+        # "放行前请做什么"。各挂起点放行网页裁剪手动面板(manual=True)都是安全的:
+        # 此刻机构指令只可能来自三个后台线程,它们在对应挂起点上都已收尾,或卡在
+        # 挂起期间不会触发的等待上(逐点见注释)。──
+        lift_fix = self.LIFT_FIX
+        LIFT_EARLY_FAULT = {"what": "升降→中间点",
+                            "fix": lift_fix + "。继续后不再重发升降,直接去放第1摞"}
+        PUSH2_FAULT = {"what": "上一轮推②(联动升)"}      # fix 在 _recover_push2 里
 
         def _upright_skip(applied):
             """A2 等待点之后的闸门要不要跳: 这一摞做了颠倒袋转正(applied≠0)
@@ -2717,13 +2958,13 @@ class ArmLoop:
                 # 的基准成立 —— 之后每轮推②联动升到上限位自动重对齐
                 self.set_phase("cutter_home")
                 self.say("裁剪: 启动回零 —— 升降升到最高(撞上限位钉停)")
-                t0 = time.time()
-                try:
-                    self._cutter_aborted(cut.lift_home_top, abort_cb=ab)
-                except BaseException as e:      # 计时先于上抛: 失败也要留痕
-                    self._cut_step("lift_home", t0, ok=False, err=str(e))
-                    raise
-                self._cut_step("lift_home", t0)
+                # 机构步: 失败不停线 —— 挂起等人工,「继续」后重发(此时只有本线程
+                # 在跑,手动面板放行是安全的)。回零是"升到上限位",重发无副作用
+                self._cutter_step(
+                    "lift_home", "升降回零(升到最高)",
+                    cut.lift_home_top, abort_cb=ab,
+                    fix="请到流水线页裁剪面板查状态,或手动『⬆ 升到最高』;"
+                        "确认升降台上方无异物、驱动器供电正常")
                 home_done = True
             a2_simple = len(a2act["waypoints"]) <= 2   # 点2=释放位(现场确认)
             # 本轮已断真空放料计数(推②前须=2): 2 点示教数显式断真空,
@@ -2751,6 +2992,11 @@ class ArmLoop:
                         self._cutter_aborted(cut.lift_middle, abort_cb=ab)
                     except BaseException as e:
                         self._cut_step("lift_mid", t0, ok=False, err=str(e))
+                        if isinstance(e, CutterError):
+                            # 机构故障: 记下恢复办法,主线程吸完第①摞时看到就挂起
+                            # 等人工(见下面"机构故障早发现");本线程不挂起 ——
+                            # 挂起要由臂线程做(它管相位显示和放行)
+                            lift_box["fault"] = LIFT_EARLY_FAULT
                         raise
                     self._cut_step("lift_mid", t0)
                 except BaseException as e:
@@ -2769,6 +3015,17 @@ class ArmLoop:
             self.play_action("A1_transfer")            # A1=吸取位
             self._pick_or_skip("pick1")                # 到位后自动视觉吸取
             self.post_grip("A1_transfer")
+            # ── 机构故障早发现(2026-12-09): 吸完第①摞时看一眼两个后台结果 ──
+            # 上一轮推②没完成(FILLED 没置、托盘没带着两摞回到最高点;本轮轮首的
+            # 升降线程因同一个错已经退出): 趁臂还在吸取位、离放料区远就挂起等
+            # 人工 —— 原先要等臂带着第①摞到了 A2 点2 才报错停线。
+            if prev_box is not None and prev_box.get("fault"):   # 首轮没有上一轮
+                self._recover_push2(prev_box, lift_box, err=prev_box.get("err"))
+            # 升降降中间点已经失败: 同理趁现在挂起,不带着第①摞去放(托盘不在接料
+            # 高度)。升降还在降(右臂慢)不算故障,照常往下走 —— 这里不新增等待。
+            if lift_box.get("fault"):
+                self.say("⚠ 升降未到中间点 —— 臂留在吸取位,挂起等人工处理")
+                self._resolve_cutter_fault(lift_box)
             fix = self._bag_j7_deg                # 颠倒袋转正(0=不转)
             applied = self.play_action("A2_place", wp_range=(0, 2),   # 到点2等/放
                                        j7_fix=fix) or 0.0
@@ -2776,7 +3033,12 @@ class ArmLoop:
                 self.set_phase("cutter_wait_push2")
                 self.say("裁剪: 等上一轮推②回位(托盘让位)再放第1摞"
                          "(通常吸料途中已完成,到点即过)")
-                self._wait_evt(prev_done, prev_box)   # 推②失败=托盘没让位
+                try:
+                    self._wait_evt(prev_done, prev_box)   # 推②失败=托盘没让位
+                except CutterError as e:
+                    # 推②是在臂来 A2 点2 的路上才报失败的: 臂已在点2 —— 同样
+                    # 挂起等人工(不带着第①摞往一个位置不明的托盘上放)
+                    self._recover_push2(prev_box, lift_box, err=e)
             self._gate_or_skip("A2_place", "align", "裁剪放料区",
                                skip_reason=_upright_skip(applied))
             if a2_simple:
@@ -2786,16 +3048,34 @@ class ArmLoop:
             # ── 放好①摞 → 发推①线程: 等升降到中间(通常早已到)即推 ──
             pbox, armed = {}, threading.Event()
 
+            def _push1_begin():
+                pbox["t0"] = time.time()             # 受理即计时(排队等待不算)
+                pbox["tok"] = self._cutter_aborted(
+                    cut.begin_push_cycle, "down", abort_cb=ab)
+
+            # 升降线程报的错在这里转交时的恢复办法: 此时第1摞已经放了(升降失败
+            # 是在吸取途中才发生的)—— 人工把升降恢复到中间点后重发推①
+            LIFT_LATE_FAULT = {"what": "升降→中间点",
+                               "fix": lift_fix + ",第1摞在托盘上(刚才若放空/"
+                                      "掉落请放回)、推杆在原位。继续后将重发推①",
+                               "resume": _push1_begin}
+            PUSH1_FAULT = {"what": "推①(联动降)",
+                           "fix": "请确认升降在中间点、第1摞在托盘上、推杆在原位"
+                                  "(面板『↔ 推杆往返』可让推杆回位)。继续后将重发推①",
+                           "resume": _push1_begin}
+
             def _push1():
                 try:
                     self._wait_evt(lift_done, lift_box)  # 升降失败在这里抛
                     note("裁剪: 第1摞已放、升降在中间点 —— 推①")
-                    t0 = time.time()             # 受理即计时(排队等待不算)
-                    pbox["tok"] = self._cutter_aborted(
-                        cut.begin_push_cycle, "down", abort_cb=ab)
-                    pbox["t0"] = t0
+                    self._cutter_aborted(_push1_begin)
                 except BaseException as e:        # 软停/机构故障: 交给主线程
                     pbox["err"] = e
+                    if isinstance(e, CutterError):
+                        # 机构故障: 带上恢复办法,主线程挂起等人工(_wait_faultable)。
+                        # 那时本线程已收尾,手动面板放行是安全的
+                        pbox["fault"] = (LIFT_LATE_FAULT
+                                         if lift_box.get("fault") else PUSH1_FAULT)
                 finally:
                     armed.set()
             self._spawn(_push1, f"cutter-push1-{self.cycles + 1}")
@@ -2812,16 +3092,49 @@ class ArmLoop:
             applied = self.play_action("A2_place", wp_range=(0, 2),   # 回点2等推杆
                                        j7_fix=fix) or 0.0
             self.set_phase("cutter_wait_push1")
-            self._wait_evt(armed, pbox)          # 推①可能尚未发出(右臂未清)
+            self._wait_faultable(armed, pbox)     # 推①可能尚未发出(右臂未清);
+            #                                   带回机构故障 → 挂起等人工
             self.say("裁剪: 等推①回位(回位=升降已在最低)再放第2摞"
                      "(到点时已回=直接放)")
-            try:                                 # 回位=推①机构段收口,落时
-                self._cutter_aborted(cut.wait, pbox["tok"], abort_cb=ab)
-                self._cut_step("push1", pbox.get("t0", time.time()))
-            except BaseException as e:
-                if pbox.get("t0") is not None:
-                    self._cut_step("push1", pbox["t0"], ok=False, err=str(e))
-                raise
+            recovered = False
+            while True:                           # 回位=推①机构段收口,落时
+                try:
+                    self._cutter_aborted(cut.wait, pbox["tok"], abort_cb=ab)
+                    break
+                except CutterError as e:
+                    self._cut_step("push1", pbox.get("t0") or time.time(),
+                                   ok=False, err=str(e))
+                    if _cutter_stall(e):
+                        # 推杆没推到底: 机构状态是确定的(推杆已自动回原位、升降
+                        # 没动、第1摞还在托盘)—— 人工清完卡料就重发推①,再等一遍
+                        self._hold_cutter(
+                            what="推杆没推到底(推①)", err=e,
+                            fix="推杆去程没推到底 —— Jetson 已自动把推杆退回原位、"
+                                "升降没动。请检查推剪处是否卡料、托盘上的料是否"
+                                "端正,清除后点继续 —— 继续后将重发推①(联动降)")
+                        pbox["t0"] = time.time()
+                        pbox["tok"] = self._cutter_aborted(
+                            cut.begin_push_cycle, "down", abort_cb=ab)
+                        continue
+                    # 其它(超时/未安全完成): 机构状态未知 —— 不停线: 挂起等人工
+                    # 确认机构到位(推①线程已收尾,此刻没有别的线程在给机构发指令,
+                    # 手动面板放行是安全的);「继续」后不再等这个句柄(它已失效),
+                    # 直接接着放第2摞
+                    self._hold_cutter(
+                        what="推①(联动降)未完成", err=e, action="continue",
+                        resume_label="▶ 继续(已确认机构到位)",
+                        fix="请确认推杆已回原位、升降已在最低点(面板『↔ 推杆往返』"
+                            "『⬇ 降到最低』可补走),剪落的料不在托盘上。"
+                            "继续后将直接放第2摞" + _stall_hint(e))
+                    recovered = True
+                    break
+                except BaseException as e:
+                    if pbox.get("t0") is not None:
+                        self._cut_step("push1", pbox["t0"], ok=False, err=str(e))
+                    raise
+            # 人工恢复后补记一条(时长≈0: 人工处理的时间不算进机构步耗时)
+            self._cut_step("push1", time.time() if recovered
+                           else pbox.get("t0", time.time()))
             self._gate_or_skip("A2_place", "align", "裁剪放料区",
                                skip_reason=_upright_skip(applied))
             if a2_simple:
@@ -2841,13 +3154,32 @@ class ArmLoop:
                     "检查真空释放配置/吸盘")
             cyc = self.cycles + 1            # 轮号在受理时定格(fin2 异步收口)
             t2 = time.time()
-            try:
-                tok = self._cutter_aborted(cut.begin_push_cycle, "up",
-                                           abort_cb=ab)
-            except BaseException as e:       # 受理即失败: 同步留痕后停线
-                self._cut_step("push2", t2, cycle=cyc, ok=False, err=str(e))
-                raise
+            while True:
+                try:
+                    tok = self._cutter_aborted(cut.begin_push_cycle, "up",
+                                               abort_cb=ab)
+                    break
+                except CutterError as e:       # 受理即失败: 不停线 —— 挂起等人工,
+                    self._cut_step("push2", t2, cycle=cyc, ok=False, err=str(e))
+                    # 「继续」后重发推②(推①线程已收尾、fin2 还没起,此刻只有本线程)
+                    self._hold_cutter(
+                        what="推②(联动升)", err=e,
+                        fix="请确认两摞都在托盘上、推杆在原位、升降在最低点"
+                            "(面板『↔ 推杆往返』『⬇ 降到最低』可补走)。"
+                            "继续后将重发推②")
+                    t2 = time.time()
+                except BaseException as e:
+                    self._cut_step("push2", t2, cycle=cyc, ok=False, err=str(e))
+                    raise
             p2_done, p2_box = threading.Event(), {}
+
+            def _push2_retry():
+                """推②没推到底之后重发(人工清完卡料,主线程在 _recover_push2 里调):
+                受理 → 等完成 → 置 FILLED;失败抛 CutterError 给调用方再挂起。"""
+                t = self._cutter_aborted(cut.begin_push_cycle, "up", abort_cb=ab)
+                self._cutter_aborted(cut.wait, t, abort_cb=ab)
+                self._cut_step("push2", time.time(), cycle=cyc)
+                hand.set_filled("armleft")
 
             def _fin2():
                 try:
@@ -2858,6 +3190,23 @@ class ArmLoop:
                     self._cut_step("push2", t2, cycle=cyc, ok=False,
                                    err=str(e))
                     p2_box["err"] = e        # 等待处会 raise,不会带病叠放
+                    if isinstance(e, CutterError):
+                        p2_box["fault"] = PUSH2_FAULT   # 下一轮主线程挂起等人工
+                        if _cutter_stall(e):
+                            # 推杆没推到底: 机构状态确定(推杆已回原位、升降没动、
+                            # 两摞还在托盘)—— 「继续」直接重发推②,不用人工升升降台
+                            p2_box["retry"] = _push2_retry
+                        if self._last_round_done(cyc):
+                            # 已经是最后一轮: 不会有主线程再来接这个错 —— 直接发
+                            # 一条警报。FILLED 没置,右臂(在跑的话)会一直等
+                            self.runner.raise_alert(
+                                code="cutter_fault", arm=self.arm,
+                                title="裁剪机构: 推②(联动升)",
+                                message=(f"裁剪机构 [推②(联动升)] 失败: {e} —— "
+                                         "第{0}轮两摞已放好但没推完、没置 FILLED"
+                                         "(右臂不会来取)。请到裁剪面板检查机构,"
+                                         "处理后停止流水线".format(cyc)),
+                                reason=str(e))
                 finally:
                     p2_done.set()
             self._spawn(_fin2, f"cutter-fin2-{self.cycles + 1}")
@@ -2872,6 +3221,55 @@ class ArmLoop:
                     "单臂模式完成后请人工取走" if self.single_shot else
                     f"第{self.cycles}轮两摞已放好,推②完成后右臂自动取"):
                 return
+
+    def _recover_push2(self, prev_box: dict, lift_box: dict, err) -> None:
+        """上一轮推②(联动升)没完成 —— 两摞没被托盘带回最高点、FILLED 没置: 挂起
+        等人工处理,之后回到正常编排。两种情形(按 fin2 留下的恢复办法分流):
+          推杆没推到底(CutterStall): 机构状态确定 —— 「继续」直接重发推②(联动升),
+            完成自动置 FILLED,不用人工动升降台;
+          其它(超时/未安全完成): 状态未知 —— 人工确认两摞在托盘、推杆回原位并把
+            升降台升到最高;「继续」= 置 FILLED 让右臂来取上一轮两摞。
+        两种情形之后都一样: 等右臂取走(EMPTY)→ 升降到中间点(本轮第①摞的接料
+        高度;失败再挂起)→ 回到正常编排。调用点: 臂正吸着本轮第①摞(吸取位,或
+        A2 点2)。本轮轮首的升降线程因同一个错已经退出,所以这里的升降由本线程
+        补做 —— 正常编排里"右臂取走后升降才降"的次序不变。
+        挂起期间手动面板放行是安全的: 升降/推①线程都已收尾或还没起,fin2 已退出;
+        放行后机构步是本线程同步做的。"""
+        cut = self.runner.cutter
+        hand = self.runner.handoff
+        ab = self.runner.abort_event.is_set
+        retry = prev_box.get("retry")
+        if retry is not None:
+            while True:
+                self._hold_cutter(
+                    what="推杆没推到底(推②)", err=err,
+                    resume_label="▶ 继续(重发推②)",
+                    fix="推杆去程没推到底 —— Jetson 已自动把推杆退回原位、升降"
+                        "没动。请检查推剪处是否卡料、托盘上的两摞是否端正,清除后"
+                        "点继续 —— 继续后将重发推②(联动升),右臂随后自动来取")
+                try:
+                    retry()                  # 完成即置 FILLED
+                    break
+                except CutterError as e:     # 重发又失败: 再挂起
+                    err = e
+        else:
+            self._hold_cutter(
+                what="上一轮推②(联动升)", err=err, action="continue",
+                resume_label="▶ 继续(右臂来取)",
+                fix="请确认上一轮两摞都在托盘上、推杆已回原位,并用裁剪面板把升降台"
+                    "升到最高(『⬆ 升到最高』)。继续后: 置 FILLED 让右臂来取,取走后"
+                    "升降降到中间点,再放本轮第1摞" + _stall_hint(err))
+            self.say("▶ 人工恢复: 置 FILLED —— 右臂来取上一轮两摞")
+            hand.set_filled(self.arm)
+        # 本轮里还有两处会读这两个结果(到 A2 点2 等上一轮推② / 推①线程等升降):
+        # 已处理,清掉旧错
+        prev_box.pop("err", None)
+        lift_box.pop("err", None)
+        if not self.single_shot:
+            hand.wait_fixture("EMPTY", self)
+        self._cutter_step(
+            "lift_mid", "升降→中间点", cut.lift_middle, abort_cb=ab,
+            fix=self.LIFT_FIX + ";确认托盘上没有遗留的料")
 
     def post_grip(self, slot: str):
         """动作间夹爪整形(通用): 槽位=某动作名或 "start"(循环首步前),
@@ -3355,13 +3753,57 @@ class FlowRunner:
         self.timing: dict = {}
         self._sim_warnings: list = []         # 测试的就绪提示(启动日志里复述)
         self.intervention: dict | None = None
-        self._on_intervention = None          # 可注入回调(测试用),缺省走 intervention.HUB.emit
-        # 某袋直线规划不出 → 流水线挂起等人工确认(2026-12-04): 臂线程阻塞在
-        # hold_for_manual_check,网页横幅「继续」/外部系统调 resume_manual_check
-        # 放行。不算失败、轮次不丢;软停/急停/终止照常生效(抛 _Abort)。
-        self._manual_hold: dict | None = None
-        self._manual_resume = threading.Event()
+        self._on_intervention = None          # 可注入回调(测试用),缺省走告警中心
+        self.alert_center = alert_center.ALERTS   # 告警中心(测试可换成独立实例)
+        # 挂起(暂停)等人工 —— 通用的"发警报 → 臂线程阻塞 → 放行/软停"
+        # (2026-12-09;12-04 的"袋不可达挂起"是它的第一个用户)。按臂登记:
+        # 两臂可同时各挂各的,放行互不串扰。袋不可达 / 无可吸目标 / 裁剪机构·
+        # 电磁阀故障 都走 hold();不算失败、轮次不丢;软停/急停/异常停线时挂起
+        # 线程抛 _Abort(与段边界软停同款,臂停在当前位),挂起信号随之作废。
+        self._holds: dict[str, dict] = {}
+        self._hold_lock = threading.Lock()
+        self._last_start: dict | None = None    # 最近一次启动参数(启动被拦时供一键重启)
+        self.alert_center.register_resumer("flow", self._resume_from_alert)
         self.pick_deferred: list[dict] = []   # 本次运行已跳过的袋(按位置记)
+
+    def raise_alert(self, *, level: str = "alarm", code: str = "alert",
+                    arm: str | None = None, bag: dict | None = None,
+                    aim_m=None, reason: str = "", source: str = "flow",
+                    message: str | None = None, extra: dict | None = None,
+                    key: str | None = None,
+                    title: str | None = None) -> dict:
+        """发一条警报到告警中心(落运行日志 + status 透出)。alarm 级同时记进
+        status 的 intervention;warn 级(预警)只进告警中心与运行日志。
+        message/extra/level/key 仅在给了/非缺省时才传给回调(老的注入回调可能
+        不认这些键)。"""
+        cb = self._on_intervention or self.alert_center.raise_alert
+        kw = dict(code=code, source=source, arm=arm, bag=bag,
+                  aim_m=aim_m, reason=reason)
+        if message:
+            kw["message"] = message
+        if extra:
+            kw["extra"] = extra
+        if title:
+            kw["title"] = title
+        if key:
+            kw["key"] = key
+        if level != "alarm":
+            kw["level"] = level
+        sig = cb(**kw)
+        if level == "alarm":
+            self.intervention = sig
+            self.note(f"🚨 警报 #{sig.get('id', '?')}: "
+                      f"{sig.get('message', reason)}")
+            self.runlog.event(
+                "intervention", arm, signal_id=sig.get("id"), code=code,
+                key=key, bag=sig.get("bag"), aim_mm=sig.get("aim_mm"),
+                reason=reason, message=sig.get("message"),
+                hold=bool(extra and extra.get("hold")))
+        else:
+            self.runlog.event("alert_warn", arm, signal_id=sig.get("id"),
+                              code=code, key=key, reason=reason,
+                              message=sig.get("message"))
+        return sig
 
     def raise_intervention(self, *, code: str = "bag_unreachable",
                            arm: str = "armleft", bag: dict | None = None,
@@ -3369,29 +3811,186 @@ class FlowRunner:
                            source: str = "flow",
                            message: str | None = None,
                            extra: dict | None = None) -> dict:
-        """发出需要人工干预信号(落盘日志 + 全局告警中心 + status 透出)。
-        message/extra 仅在给了时才传给回调(老的注入回调可能不认这两个键)。"""
-        cb = self._on_intervention or intervention.HUB.emit
-        kw = dict(code=code, source=source, arm=arm, bag=bag,
-                  aim_m=aim_m, reason=reason)
-        if message:
-            kw["message"] = message
-        if extra:
-            kw["extra"] = extra
-        sig = cb(**kw)
-        self.intervention = sig
-        self.note(f"🚨 人工干预 #{sig.get('id', '?')}: "
-                  f"{sig.get('message', reason)}")
-        self.runlog.event(
-            "intervention", arm, signal_id=sig.get("id"), code=code,
-            bag=sig.get("bag"), aim_mm=sig.get("aim_mm"),
-            reason=reason, message=sig.get("message"),
-            hold=bool(extra and extra.get("hold")))
+        """发出需要人工干预的警报(旧名保留: 12-04 起的调用方/测试在用)。"""
+        return self.raise_alert(code=code, arm=arm, bag=bag, aim_m=aim_m,
+                                reason=reason, source=source, message=message,
+                                extra=extra)
+
+    def warn(self, *, key: str, code: str, message: str,
+             reason: str = "", arm: str | None = None,
+             extra: dict | None = None, title: str | None = None) -> dict:
+        """发一条**预警**(黄色,不停机、不用确认)。同 key 同时只有一条,
+        再发 = 刷新它的文案。"""
+        return self.raise_alert(level="warn", key=key, code=code, arm=arm,
+                                message=message, reason=reason, extra=extra,
+                                title=title)
+
+    def clear_warning(self, key: str) -> None:
+        """预警的条件解除了(料够了等): 自动收掉,不劳烦人确认。"""
+        self.alert_center.clear(key=str(key), by="flow", note="条件已解除",
+                                why="gone")
+
+    # ------------------------------------------------ 挂起(暂停)等人工: 通用机制
+    RESUME_API = alert_center.RESUME_API          # "/api/alerts/resume"
+    MANUAL_RESUME_API = "/api/flow/manual_check/resume"   # 旧接口名(仍在)
+
+    def hold(self, arm: "ArmLoop", *, key: str, code: str, message: str,
+             reason: str = "", phase: str = "wait_alert",
+             title: str | None = None, label: str | None = None,
+             bag: dict | None = None, aim_m=None,
+             resume_label: str = "▶ 继续", fix: str = "",
+             extra: dict | None = None, check=None) -> dict:
+        """臂线程调用 —— "外部问题不终止流水线"的统一出口(2026-12-09):
+        发 alarm 级警报并登记暂停,然后**阻塞**在这里,直到 resume_hold() 放行
+        (返回该信号)接着往下走;软停/急停/异常停线 → 抛 _Abort(与段边界软停
+        同款,臂停在当前位),那条挂起信号随之作废。
+          key    挂起类别(bag_unreachable / pick_no_target / cutter_fault /
+                 valve_fault),按臂各一条
+          phase  挂起期间的相位(计入循环等待时长;报告甘特里是灰块)
+          fix    放行前人工要做的事(横幅确认框原文);resume_label「继续」按钮文字
+          extra  信号附加字段: action=放行后做什么(rescan/retry/skip/continue),
+                 cutter_manual=暂停期间是否允许网页裁剪面板手动动机构
+          check  放行前的现场复核: 返回 None=可以放行,返回文字=还不行的原因"""
+        if self.abort_event.is_set() or not self._running:
+            raise _Abort()                      # 没在运行(试跑/已停): 无从挂起
+        # 挂起警报**不带 key**(不同于料量预警): 每次挂起都是一条新信号 —— 放行/作废
+        # 时它会被收掉;重发又失败再挂起,就该重新提醒一遍(同 key 会折进上一条)
+        sig = self.raise_alert(code=code, arm=arm.arm, bag=bag, aim_m=aim_m,
+                               message=message, reason=reason, title=title,
+                               extra={"hold": True, "resume_api": self.RESUME_API,
+                                      **(extra or {})})
+        ev = threading.Event()
+        h = {"arm": arm.arm, "signal_id": sig.get("id"), "key": key,
+             "code": code, "title": title, "label": label,
+             "reason": str(reason or ""), "bag": sig.get("bag"),
+             "resume_label": resume_label, "fix": fix,
+             "action": (extra or {}).get("action", "continue"),
+             "cutter_manual": bool((extra or {}).get("cutter_manual")),
+             "check": check, "note": "", "since": time.time(), "_ev": ev}
+        with self._hold_lock:
+            self._holds[arm.arm] = h
+        try:
+            self.alert_center.set_hold(sig.get("id"), {
+                "owner": "flow", "arm": arm.arm, "action": h["action"],
+                "label": resume_label, "fix": fix, "title": title,
+                "resume_api": self.RESUME_API, "since": h["since"],
+                "cutter_manual": h["cutter_manual"]})
+            arm.set_phase(phase)
+            self.runlog.event("manual_wait", arm.arm, signal_id=sig.get("id"),
+                              code=code, key=key, label=label, title=title,
+                              reason=str(reason or ""))
+            while True:
+                if self.abort_event.is_set() or not self._running:
+                    raise _Abort()
+                if ev.wait(timeout=0.4):
+                    break
+        except BaseException:
+            # 没等到放行就结束了(软停/急停/异常停线): 挂起作废 —— 别在横幅上
+            # 留一个点不动的「继续」
+            self.alert_center.clear(signal_id=sig.get("id"), by="stop",
+                                    note="流水线已停止,挂起作废", force=True,
+                                    why="stopped")
+            raise
+        finally:
+            with self._hold_lock:
+                if self._holds.get(arm.arm) is h:
+                    del self._holds[arm.arm]
+        self.runlog.event("manual_resume", arm.arm, signal_id=sig.get("id"),
+                          code=code, key=key, label=label, title=title,
+                          action=h["action"], reason=str(reason or ""),
+                          note=h.get("note", ""))
         return sig
 
-    # ------------------------------------------------ 袋不可达: 挂起等人工确认
-    MANUAL_RESUME_API = "/api/flow/manual_check/resume"
+    def hold_status(self) -> list[dict]:
+        """当前所有挂起(供 status / 横幅 / 外部系统轮询);每条带 waited_s。"""
+        with self._hold_lock:
+            hs = list(self._holds.values())
+        now = time.time()
+        return [{k: v for k, v in h.items()
+                 if k not in ("_ev", "check", "since")}
+                | {"waited_s": round(now - h["since"], 1)} for h in hs]
 
+    def manual_check_hold(self) -> dict | None:
+        """最早的一条挂起;None=没在等(旧接口名,status / 旧横幅在用)。"""
+        hs = self.hold_status()
+        return hs[0] if hs else None
+
+    def resume_hold(self, signal_id=None, arm: str | None = None,
+                    note: str = "") -> dict:
+        """人工处理完继续(网页横幅「继续」/ 告警中心 resume / 旧接口): 放行挂起中
+        的臂线程 —— 它从 hold() 返回,按该处的 action 往下走(重扫 / 重发这一步 /
+        跳过这袋 …)。
+        signal_id 给了且与当前挂起的信号不符 → 不放行(防误放行别的事);挂起带
+        现场复核(check)且复核不过 → 不放行并说明原因。"""
+        with self._hold_lock:
+            hs = list(self._holds.values())
+        if arm:
+            hs = [h for h in hs if h["arm"] == arm]
+        if signal_id is not None:
+            if hs and all(int(h["signal_id"]) != int(signal_id) for h in hs):
+                ids = ", ".join(f"#{h['signal_id']}" for h in hs)
+                return {"ok": True, "resumed": False,
+                        "note": f"信号 #{signal_id} 不是当前挂起的那一条"
+                                f"({ids}),未放行"}
+            hs = [h for h in hs if int(h["signal_id"]) == int(signal_id)]
+        if not hs:
+            return {"ok": True, "resumed": False,
+                    "note": "流水线当前没有在等人工处理"}
+        h = hs[0]
+        chk = h.get("check")
+        why = chk() if chk is not None else None
+        if why:
+            return {"ok": True, "resumed": False, "signal_id": h["signal_id"],
+                    "note": why}
+        h["note"] = note
+        h["_ev"].set()
+        ack = self.alert_center.clear(
+            signal_id=h["signal_id"], by="resume", force=True,
+            note=note or f"继续: {h.get('title') or h.get('label') or h['key']}",
+            why="resumed")
+        return {"ok": True, "resumed": True, "label": h.get("label"),
+                "key": h["key"], "code": h["code"], "action": h["action"],
+                "arm": h["arm"], "signal_id": h["signal_id"], "ack": ack}
+
+    def resume_manual_check(self, signal_id=None, note: str = "") -> dict:
+        """旧接口名(网页旧横幅 / POST /api/flow/manual_check/resume /
+        12-04 的测试桩在用)= resume_hold。"""
+        return self.resume_hold(signal_id=signal_id, note=note)
+
+    def _resume_from_alert(self, sig: dict, note: str = "") -> dict:
+        """告警中心放行"flow"环节的挂起时调这里(信号 → 对应的那条挂起)。"""
+        return self.resume_hold(signal_id=sig.get("id"), note=note)
+
+    def cutter_manual_ok(self) -> bool:
+        """流水线虽在运行,但正因裁剪机构故障挂起等人工: 此刻没有任何流水线线程
+        在给机构发指令(各挂起点逐一核过,见 _loop_left_cutter 处的说明)——
+        网页裁剪面板放行,人工恢复机构全靠它(app.flow_cutter_cmd 用)。"""
+        return self._running and any(h["cutter_manual"]
+                                     for h in self.hold_status())
+
+    def _alert_start_blocked(self, cut_missing: list[str],
+                             restartable: bool) -> None:
+        """启动被前置检查里的"裁剪机构连不上"拦下(cut_missing = 那几条):
+        流水线不启动(机械臂不动),但发一条 alarm(横幅 + webhook)。
+        restartable(手动启动): 带「重新启动」入口 —— 处理完点一下,按同样的
+        参数把启动流程再走一遍;协作线程里启动的不带(协作页有自己的重试)。"""
+        if not cut_missing:
+            return
+        why = ";".join(cut_missing)
+        head = "裁剪机构不可达,流水线未启动(机械臂未动)"
+        hint = "检查 Jetson 上的 ws_control 是否在跑、网线/供电是否正常"
+        if restartable:
+            self.alert_center.raise_start_blocked(
+                code="cutter_unreachable",
+                message=f"{head} —— {hint};处理完点「重新启动流水线」",
+                reason=why, restart=self._last_start)
+        else:
+            self.alert_center.raise_alert(
+                code="cutter_unreachable", source="flow", title="启动被拦",
+                message=f"{head} —— {hint}", reason=why,
+                extra={"start_blocked": True})
+
+    # ------------------------------------------------ 袋不可达: 挂起等人工确认
     def hold_for_manual_check(self, arm: "ArmLoop", bag: dict | None,
                               aim=None, reason: str = "") -> dict:
         """臂线程调用: 目标袋直线规划不出 —— 臂不动,发人工干预信号,流水线
@@ -3401,58 +4000,18 @@ class FlowRunner:
         info = intervention.format_bag_info(bag)
         label = (info or {}).get("label", "?")
         base = intervention.format_unreachable_message(info, str(reason or ""))
-        sig = self.raise_intervention(
-            code="bag_unreachable", arm=arm.arm, bag=bag, aim_m=aim,
-            reason=reason,
+        arm.say(f"⏸ 袋 {label} 直线规划不出,臂停在当前位;流水线暂停等"
+                "人工检查 —— 处理完点页面顶部横幅的「继续」"
+                "(跳过这袋,重扫后吸下一袋)")
+        return self.hold(
+            arm, key="bag_unreachable", code="bag_unreachable",
+            phase=PICK_WAIT_PHASE, title=f"袋 {label} 直线规划不出",
             message=(f"{base} —— 流水线已暂停(臂停在当前位),"
                      "处理完点「继续」: 跳过这袋,重扫后吸下一袋"),
-            extra={"hold": True, "resume_api": self.MANUAL_RESUME_API})
-        self._manual_resume.clear()
-        self._manual_hold = {"arm": arm.arm, "signal_id": sig.get("id"),
-                             "label": label, "reason": str(reason or ""),
-                             "bag": sig.get("bag"), "since": time.time()}
-        try:
-            arm.set_phase(PICK_WAIT_PHASE)
-            arm.say(f"⏸ 袋 {label} 直线规划不出,臂停在当前位;流水线暂停等"
-                    "人工检查 —— 处理完点页面顶部横幅的「继续」"
-                    "(跳过这袋,重扫后吸下一袋)")
-            self.runlog.event("manual_wait", arm.arm,
-                              signal_id=sig.get("id"), label=label,
-                              reason=str(reason or ""))
-            while not self._manual_resume.wait(timeout=0.4):
-                if self.abort_event.is_set() or not self._running:
-                    raise _Abort()
-        finally:
-            self._manual_hold = None
-        return sig
-
-    def manual_check_hold(self) -> dict | None:
-        """当前是否在等人工确认(供 status / 横幅 / 外部系统轮询);None=没在等。"""
-        h = self._manual_hold
-        if not h:
-            return None
-        out = {k: v for k, v in h.items() if k != "since"}
-        out["waited_s"] = round(time.time() - h["since"], 1)
-        return out
-
-    def resume_manual_check(self, signal_id=None, note: str = "") -> dict:
-        """人工确认继续(网页横幅「继续」/外部系统调接口): 放行挂起的臂线程
-        —— 它把这一袋记入本次运行已跳过,重扫后按顺序吸下一袋。
-        signal_id 给了且与当前挂起的信号不符 → 不放行(防误放行别的事)。"""
-        h = self._manual_hold
-        if h is None:
-            return {"ok": True, "resumed": False,
-                    "note": "流水线当前没有在等人工确认"}
-        if signal_id is not None and int(signal_id) != int(h["signal_id"]):
-            return {"ok": True, "resumed": False,
-                    "note": f"信号 #{signal_id} 不是当前挂起的那一条"
-                            f"(#{h['signal_id']}),未放行"}
-        self._manual_resume.set()
-        ack = intervention.HUB.ack(
-            signal_id=h["signal_id"], acked_by="resume",
-            note=note or f"继续: 跳过 {h.get('label')}")
-        return {"ok": True, "resumed": True, "label": h.get("label"),
-                "ack": ack}
+            reason=reason, label=label, bag=bag, aim_m=aim,
+            resume_label="▶ 继续(跳过这袋)",
+            fix="继续后将跳过这一袋(本次运行不再吸它),重新扫描后按顺序吸下一袋。",
+            extra={"action": "skip"})
 
     def defer_pick(self, row: dict, reason: str = "") -> dict:
         """把一袋记入"本次运行已跳过"。按**位置**记,不按标号: 标号随右边的
@@ -3476,7 +4035,7 @@ class FlowRunner:
     # ------------------------------------------------------------ 生命周期
     def start(self, robot: TianlianRobot | None, *, step_mode: bool = False,
               only: str | None = None, rounds: int | None = None,
-              valve_real: bool = False) -> dict:
+              valve_real: bool = False, auto_restart: bool = True) -> dict:
         """only: None=双臂连续 / "left"|"right"=单臂测试(只跑 1 个循环
         自动停,不等另一臂的令牌 —— 检查也只查该臂的前置项)。
         rounds: None/0=连续不限轮 / N=每臂跑满 N 个循环后整线自动停
@@ -3485,17 +4044,25 @@ class FlowRunner:
         最近实拍节拍占位),只有升降/推杆按流水线真实时序运动;编排/令牌/
         轮次/软停/单步确认与正式运行完全同一段代码(臂线程=SimArmLoop)。
         robot 可为 None(不需要连机器人,也不碰相机);前置只查裁剪机构。
-        valve_real: 测试中吸盘电磁阀是否同步真动(默认只占位)。"""
+        valve_real: 测试中吸盘电磁阀是否同步真动(默认只占位)。
+        auto_restart(2026-12-09): 启动被"裁剪机构连不上"拦下时发的警报带不带
+        「重新启动」入口。手动启动(网页 ▶)=True;协作线程传 False —— 协作页有
+        自己的"重跑本站流水线",横幅上再给一个入口会绕开协作的编排。"""
         if self._running:
             raise FlowError("流水线已在运行")
-        # 人工触发的新一次启动(含协作暂停后的恢复)= 已对上一条干预信号做
-        # 过处理;没处理的袋会再次触发新信号,不会丢告警
-        intervention.HUB.ack(acked_by="flow_start", note="新一次流水线启动")
+        # 人工触发的新一次启动(含协作暂停后的恢复、横幅上的「重新启动」)= 上一条
+        # 运行留下的警报都已过时: 全部收掉(含暂停登记 —— 流水线没在跑,不会有
+        # 活着的挂起);没处理的袋/故障会再次触发新信号,不会丢告警
+        self.alert_center.clear(source="flow", by="flow_start", force=True,
+                                note="新一次流水线启动", why="restart")
         if rounds is None or rounds == 0:
             rounds = None
         elif (not isinstance(rounds, int) or isinstance(rounds, bool)
                 or not 1 <= rounds <= 999):
             raise FlowError("rounds 需为 1~999 的整数(0/None=连续不限轮)")
+        # 启动参数留一份: 启动被裁剪机构拦下时,警报横幅的「重新启动」按它原样再起
+        self._last_start = {"step_mode": bool(step_mode), "arms": only,
+                            "rounds": rounds, "valve_real": bool(valve_real)}
         arm_sim = only == flow_runlog.SIM_RUN_ONLY      # 裁剪机构测试
         only_arm = (None if arm_sim else
                     {"left": "armleft", "right": "armright", None: None}.get(only))
@@ -3505,7 +4072,12 @@ class FlowRunner:
         rd = (flow_store.readiness_cutter_test(cfg) if arm_sim
               else flow_store.readiness(cfg, only=only_arm))
         if rd["missing"]:
-            raise FlowError("前置检查未通过: " + ";".join(rd["missing"]))
+            # 其中"裁剪机构连不上"属于外部问题: 同样拦住不启动(机械臂不动),但
+            # 发一条警报(横幅 + webhook),不只弹一个报错就没了
+            cut = [m for m in rd["missing"] if m.startswith("裁剪机构")]
+            self._alert_start_blocked(cut, auto_restart)
+            raise FlowStartBlocked("前置检查未通过: " + ";".join(rd["missing"]),
+                                   cutter=bool(cut))
         # 颠倒袋转正(2026-12-07)启动自检: 左臂真跑且开关开着时,提前核对 A2
         # 各路点加 J7 转角后的几何(只是绕吸嘴轴自转)与限位 —— 开跑前拦住,
         # 那时手上没袋。臂占位测试不碰正运动学
@@ -3534,9 +4106,9 @@ class FlowRunner:
         self._failed = None
         self.intervention = None
         # 每次启动都是新的一次: 上次运行跳过的袋、挂起状态都不带过来
-        self._manual_hold = None
+        with self._hold_lock:
+            self._holds.clear()
         self.pick_deferred = []
-        self._manual_resume.clear()
         self.round_stats, self._rounds_done = [], 0
         self._round_prev_end = None
         self._cut_steps.clear()
@@ -3775,7 +4347,10 @@ class FlowRunner:
             pass
         self.runlog = flow_runlog.NullLogger()
 
-    def abort(self, why: str):
+    def abort(self, why: str, alarm: bool = False):
+        """异常停线。alarm=True(臂线程失败路径传)= 同时发一条警报(横幅 +
+        webhook,2026-12-09): 人不在屏幕前也知道线停了;急停等人工触发的停线
+        不传 —— 人就在按按钮,不用再响一次。"""
         if not self._running:
             return
         self._failed = why
@@ -3783,6 +4358,15 @@ class FlowRunner:
         self._step_confirmed.set()
         self.note(f"‼ 异常停线: {why}")
         self.runlog.event("abort", None, why=why)
+        if alarm:
+            try:
+                self.raise_alert(
+                    code="flow_stopped", title="流水线异常停止",
+                    message=(f"流水线异常停止: {why} —— 臂停在当前位;"
+                             "排除原因后到流水线页重新启动"),
+                    reason=str(why), extra={"action": "restart"})
+            except Exception:                               # noqa: BLE001
+                pass            # 发警报只是知会,绝不能拖垮停线本身
         # 裁剪机构: 异常停线时后台全停(推杆/升降随时可停,下次动作前
         # 服务端自动清急停);失败不让它拖着走完
         if self.cutter is not None:
@@ -3835,7 +4419,7 @@ class FlowRunner:
             return self._vacuum_sim(arm, event, vac, hold)
         m0 = time.monotonic()
         if vac.get("mode") == "valve":
-            _set_vacuum_valve(self, event == "grab", vac)
+            self._valve_cmd(arm, event == "grab", vac)
             arm.say(f"真空{event}(电磁阀 {'通' if event == 'grab' else '断'})")
             self._sleep_abort(hold)
         elif vac.get("mode") == "gripper":
@@ -3856,6 +4440,39 @@ class FlowRunner:
             "vacuum", arm.arm, event=event, mode=vac.get("mode"),
             gripper_position=vac.get("gripper_position"),
             hold_s=hold, duration_s=round(time.monotonic() - m0, 3))
+
+    def _valve_cmd(self, arm: ArmLoop, on: bool, vac: dict) -> None:
+        """吸盘电磁阀指令(经裁剪机构 Jetson 的继电器)。CutterError 不再直接停线
+        (2026-12-09): 发警报并挂起等人工,「继续」后**重发同一条指令** —— 通/断
+        是置位,重复发没有副作用(现场若已手动接过气路,重发只会把它校回这一步
+        该有的状态)。试跑/没在运行时无从挂起,照旧上抛(试跑失败)。"""
+        what = "电磁阀通电(吸)" if on else "电磁阀断电(放)"
+        while True:
+            try:
+                _set_vacuum_valve(self, on, vac)
+                return
+            except CutterError as e:
+                if not self._running:
+                    raise
+                arm.say(f"⏸ {what}指令失败: {e} —— 流水线暂停等人工处理")
+                # 断电(放)发生在 A2 点2: 升降/推①线程此刻都已收尾或还没起,
+                # 手动面板放行是安全的;通电(吸)发生在吸取位,可能正与轮首的
+                # 升降线程或推①并行 —— 不放行
+                self.hold(
+                    arm, key="valve_fault", code="valve_fault",
+                    phase="wait_alert", title=f"裁剪机构: {what}",
+                    message=(f"裁剪机构 [{what}] 指令失败: {e} —— "
+                             "流水线已暂停(臂停在当前位)。"
+                             + ("处理完点「继续」: 将重发通电指令"
+                                if on else
+                                "处理完点「继续」: 将重发断电指令"
+                                "(物料会落下,请确认下方是托盘、没有异物)")),
+                    reason=str(e), resume_label="▶ 继续(重发电磁阀指令)",
+                    fix=("气路/继电器/Jetson 未恢复请先处理;若现场已手动接通气路,"
+                         "可直接继续(重发通电指令无副作用)" if on else
+                         "请确认物料可以落下(下方是托盘、无异物、手已离开);"
+                         "气路/继电器/Jetson 未恢复请先处理"),
+                    extra={"action": "retry", "cutter_manual": not on})
 
     def _vacuum_sim(self, arm: ArmLoop, event: str, vac: dict, hold: float):
         """裁剪机构测试的真空占位(阀没勾"同步动作",或夹爪联动/手动模式):
@@ -3970,8 +4587,13 @@ class FlowRunner:
             "running": self.running,
             "failed": self._failed,
             "intervention": self.intervention,
-            # 正在等人工确认(某袋直线规划不出,流水线挂起): None=没在等
+            # 正在等人工处理(某袋直线规划不出/没有可吸目标/裁剪机构故障…,
+            # 流水线挂起): holds=全部(每臂至多一条);manual_check=最早的一条
+            # (旧字段,旧页面在读);None/[]=没在等
+            "holds": self.hold_status(),
             "manual_check": self.manual_check_hold(),
+            # 因裁剪机构故障挂起时为 True: 网页裁剪手动面板此时放行(人工复位用)
+            "cutter_manual": self.cutter_manual_ok(),
             # 本次运行已跳过的袋(人工确认过不可达),启动时清空
             "pick_deferred": [{"label": d.get("label"), "reason": d.get("reason"),
                                "p_base_mm": [round(v * 1000.0, 1)

@@ -7,6 +7,7 @@
 # 请求(客户端→服务端):
 #   {"id":1, "cmd":"push", "mode":"cycle"}        推拉: cycle=往返(去左限位→回右限位, 默认)
 #                                                 "left"/"right"=单程到限位   可选 "speed":r/min
+#                                                 可选 "retry_speed":r/min(见下"丢步处理")
 #   {"id":2, "cmd":"lift", "dir":"down"}          升降: 到限位撞停(默认下降)   可选 "dir":"up"
 #                                   "revs":11.3   或按圈数走(走完自然停, 不撞限位)   可选 "speed"
 #                                   "skip_if_at":"top"|"middle"
@@ -19,6 +20,8 @@
 #                                                 可选 "lift_dir":"up"=升降改上升
 #                                                 可选 "speed":推杆 r/min   "lift_speed":升降 r/min
 #                                                 (2026-11-25 加, 10~600; 不带=沿用服务端默认 300)
+#                                                 可选 "retry_speed":去程丢步后重推的速度 r/min
+#                                                 (2026-12-09; 不带=原速的 50%)
 #   {"id":4, "cmd":"stop"}                        全停/中止当前动作(随时可发)
 #   {"id":5, "cmd":"status"}                      查询状态(带 "lift": 升降位置快照
 #                                                 at_top/pos/top_ref/at_middle)
@@ -36,6 +39,10 @@
 #       aborted=被stop中止  timeout=等待超时  comms=通讯丢失  error=指令失败/没启动
 #       (2026-11-25 起: 行程>=2圈的动作, 停下时若还压在"起点侧"限位上=根本没离开
 #        (清急停/启动没生效), 也记 error —— 老版会误记成"撞限位停"并回 ok=true)
+#       (2026-12-09 起 推杆去程丢步处理: 驱动器是开环, 去程"走完脉冲自然停"=没到左限位
+#        =丢步/被卡。先降速重推一次: 到了 → 腿照旧记 limit_neg 并带 "retry":1, done 多一个
+#        "retried":{"ok":true,"speed":..}; 仍不到 → 腿记 error + why, done.ok=false;
+#        联动里此时推杆已回原位(push_home 腿)、**升降没动**)
 #   {"id":.., "type":"error", "code":"busy"}      上一动作还没结束(每次只执行一个动作, 不排队)
 #       code 还可能是 bad_cmd / bad_args / bad_json
 #
@@ -222,6 +229,18 @@ GUARD_GRACE_S = 0.2         # 第一次看到"没转且压着起点限位"后, �
 # 撞限位是强制急停, 驱动器会锁住, 清掉锁才能反向。串口提速后"清急停"离停下只剩几十毫秒
 # (提速前≥0.6s); 真机要多久才接受清除没有数据, 故清急停前留这点余量。实跑稳定后可调 0。
 REVERSE_SETTLE_S = 0.1
+# 触发后头几毫秒读状态字, 驱动器可能还没置 bit2"电机运行"(OL57-R 实测: 触发后
+# ~1-3ms 读到"没在转")。2026-11-26 提速前每条串口事务自带 100ms 等待, 所以没事;
+# 提速后起点不在"起点侧限位"上的腿(没有上面的"未启动"保险遮着)会被立刻误判成
+# "走完脉冲自然停", 而电机其实在走(2026-12-09 日志实证: 128ms 就回 position)。
+# 现在: 没见过"运行中"、且两个限位都没压着时, 触发后这么久之内不下"已停"的结论。
+START_GRACE_S = 0.15
+# 推杆去程丢步处理(2026-12-09)。驱动器是开环(OL57-R 无编码器): 负载超过该转速
+# 下的力矩就丢步, 驱动器不知道, 把剩下的脉冲发完"自然停" —— 即 result=position
+# 且没到左限位。处理 = 降速再推一次(步进电机转速越低力矩越大); 仍不到 → 回原位、
+# 报故障。指令没带 retry_speed 时, 重推速度 = 原速 × 这个百分比。
+RETRY_DEFAULT_PCT = 50
+STALL_WHY = "去程没到左限位(丢步或被卡): 降速重推仍未到"
 
 def _start_guard(pulses):
     """本次行程的"起点侧限位"DI 位: 往负向走 → 起点侧是正限位(0x02), 反之负限位(0x04)。
@@ -240,9 +259,12 @@ def _how_stopped(di):
 def wait_axis(bus, addr, timeout, cancel, t0=None, guard=0):
     """等单轴停止, 返回 {'result':..., 'ms':...}; cancel 置位则急停并返回 aborted。
     guard=起点侧限位 DI 位(见 _start_guard, 0=不判): 停下时还压在起点侧限位且一直
-    没转起来 → result=error(先给 GUARD_GRACE_S 的宽限, 防刚下发还没转的误判)。"""
+    没转起来 → result=error(先给 GUARD_GRACE_S 的宽限, 防刚下发还没转的误判)。
+    2026-12-09: 还没见过"运行中"时, 不在 START_GRACE_S 内把"没转且没压限位"当成
+    走完(见 START_GRACE_S 注释); 压着限位的结论(撞限位/顶着自己这侧限位)照旧立刻下。"""
     t0 = t0 or time.time()
     stuck_since = None
+    saw_running = False
     while True:
         if cancel.is_set():
             bus.estop(addr)
@@ -251,7 +273,9 @@ def wait_axis(bus, addr, timeout, cancel, t0=None, guard=0):
         if st is None:
             bus.estop(addr)
             return {"result": "comms", "ms": round((time.time() - t0) * 1000)}
-        if not (st & 0x04):
+        if st & 0x04:
+            saw_running = True
+        else:
             di = bus.read_reg(addr, 6)
             on_start = bool(guard) and di is not None and bool(di & guard)
             if on_start:
@@ -261,6 +285,9 @@ def wait_axis(bus, addr, timeout, cancel, t0=None, guard=0):
                 elif now - stuck_since >= GUARD_GRACE_S:
                     return {"result": "error", "ms": round((now - t0) * 1000),
                             "why": "未启动: 仍停在起点侧限位"}
+            elif (not saw_running and time.time() - t0 < START_GRACE_S
+                  and not (di is not None and di & 0x06)):
+                pass                             # 刚触发, 驱动器可能还没置"运行中": 再等等
             else:
                 return {"result": _how_stopped(di),
                         "ms": round((time.time() - t0) * 1000)}
@@ -324,7 +351,8 @@ def norm_push(a):
     mode = a.get("mode", "cycle")
     if mode not in ("cycle", "left", "right"):
         raise ValueError("mode 只能是 cycle/left/right")
-    return {"mode": mode, "speed": _chk_speed(a.get("speed"))}
+    return {"mode": mode, "speed": _chk_speed(a.get("speed")),
+            "retry_speed": _chk_speed(a.get("retry_speed"))}
 
 def norm_lift(a):
     d = a.get("dir", "down")
@@ -349,7 +377,60 @@ def norm_cycle(a):
     if ld not in ("down", "up"):
         raise ValueError("lift_dir 只能是 down/up")
     return {"lift_dir": ld, "speed": _chk_speed(a.get("speed")),
-            "lift_speed": _chk_lift_speed(a.get("lift_speed"))}
+            "lift_speed": _chk_lift_speed(a.get("lift_speed")),
+            "retry_speed": _chk_speed(a.get("retry_speed"))}
+
+def push_left_leg(bus, cancel, name, speed, retry_speed):
+    """推杆去程(负向, 应撞左限位钉停), 带丢步处理(2026-12-09, 见 STALL_WHY 注释)。
+      正常到左限位 → legs=[{name: limit_neg}], ok=True
+      没到左限位(position) → 降速再推一段; 重推到 → ok=True + retried={'ok': True,...}
+      重推仍不到 → legs=[{name: error, why=STALL_WHY, retry=...}], ok=False
+        (不自己回原位: 由调用方决定 —— 联动里回原位且不带动升降, 手动往返走正常回程)
+    speed/retry_speed 为 None 时: 原速取速度寄存器回读值, 重推速度=原速×RETRY_DEFAULT_PCT%。
+    重推后速度寄存器恢复成原速(回程/后续动作不受影响)。"""
+    bus.clear_estop(1)
+    p0 = bus.read_pos(1)
+    if not bus.run_move(1, -LEG):
+        return {"legs": [{"leg": name, "result": "error"}], "ok": False, "retried": None}
+    r = wait_axis(bus, 1, T_LEG, cancel, guard=_start_guard(-LEG))
+    p1 = bus.read_pos(1)
+    if p0 is not None and p1 is not None:
+        r["pulses"] = p1 - p0            # 走过的指令脉冲(开环: 是"发了多少", 不是实际位移)
+    if r["result"] != "position":
+        return {"legs": [{"leg": name, **r}], "ok": r["result"] in SAFE_END,
+                "retried": None}
+
+    # ---- 没到左限位 = 丢步或被卡: 降速再推一次 ----
+    base = speed if speed is not None else (bus.read_reg(1, 0x36) or PUSH_SPEED)
+    rs = (retry_speed if retry_speed is not None
+          else max(SPEED_MIN, int(base * RETRY_DEFAULT_PCT / 100)))
+    retried = {"first": {"ms": r["ms"], "pulses": r.get("pulses")}, "speed": rs}
+    bus.set_speed(1, rs)
+    bus.clear_estop(1)
+    q0 = bus.read_pos(1)
+    r2 = None
+    if bus.run_move(1, -LEG):
+        r2 = wait_axis(bus, 1, T_LEG, cancel, guard=_start_guard(-LEG))
+        q1 = bus.read_pos(1)
+        if q0 is not None and q1 is not None:
+            r2["pulses"] = q1 - q0
+    bus.set_speed(1, base)              # 恢复原速
+    res2 = r2["result"] if r2 else "error"
+    if r2 is not None and res2 == "limit_neg":
+        retried.update(ok=True, ms=r2["ms"], pulses=r2.get("pulses"))
+        leg = {"leg": name, "result": "limit_neg", "ms": r["ms"] + r2["ms"],
+               "retry": 1}
+        if r.get("pulses") is not None and r2.get("pulses") is not None:
+            leg["pulses"] = r["pulses"] + r2["pulses"]
+        return {"legs": [leg], "ok": True, "retried": retried}
+    if r2 is not None and res2 == "timeout":
+        bus.estop(1)                    # 还在走: 先停下, 别让它继续跑
+    retried.update(ok=False, ms=(r2["ms"] if r2 else 0), result=res2)
+    bad = {"leg": name, "result": "error", "why": STALL_WHY, "retry": retried,
+           "ms": r["ms"] + (r2["ms"] if r2 else 0)}
+    if cancel.is_set() and r2 is not None:
+        bad["result"] = res2            # 被中止: 如实记 aborted
+    return {"legs": [bad], "ok": False, "retried": retried}
 
 def job_push(bus, cancel, args):
     """推拉: cycle=往返(去左限位→回右限位) / left / right 单程"""
@@ -372,9 +453,15 @@ def job_push(bus, cancel, args):
         return r["result"] in SAFE_END
 
     if mode in ("cycle", "left"):
-        if not leg("left", -LEG):
-            return out
-        if mode == "left":
+        first = push_left_leg(bus, cancel, "left", args["speed"], args.get("retry_speed"))
+        out["legs"] += first["legs"]
+        if first["retried"]:
+            out["retried"] = first["retried"]
+        if mode == "left" or (not first["ok"] and first["retried"] is None):
+            return out                     # 单程: 到哪算哪; 指令没发成/超时/被中止: 原样返回
+        if not first["ok"]:
+            time.sleep(REVERSE_SETTLE_S)   # 重推仍没到: 照常回原位, 结果照旧记 error
+            leg("right", LEG)
             return out
         time.sleep(REVERSE_SETTLE_S)
     leg("right", LEG)
@@ -410,17 +497,23 @@ def job_cycle(bus, cancel, args):
         bus.set_speed(2, args["lift_speed"])
     out = {"cmd": "cycle", "legs": []}
 
-    bus.clear_estop(1)
-    p0 = bus.read_pos(1)
-    if not bus.run_move(1, -LEG):
-        out["legs"].append({"leg": "push_left", "result": "error"})
-        return out
-    r = wait_axis(bus, 1, T_LEG, cancel, guard=_start_guard(-LEG))
-    p1 = bus.read_pos(1)
-    if p0 is not None and p1 is not None:
-        r["pulses"] = p1 - p0
-    out["legs"].append({"leg": "push_left", **r})
-    if r["result"] not in SAFE_END:
+    first = push_left_leg(bus, cancel, "push_left", args["speed"], args.get("retry_speed"))
+    out["legs"] += first["legs"]
+    if first["retried"]:
+        out["retried"] = first["retried"]
+    if not first["ok"]:
+        if first["retried"] is not None and not cancel.is_set():
+            # 重推仍没到左限位 = 故障: 推杆回原位, **不带动升降**(升降停在原处,
+            # 人工清掉卡料/扶正物料后重发这一步即可); 结果记 error, 上层停线报警
+            time.sleep(REVERSE_SETTLE_S)
+            bus.clear_estop(1)
+            if not bus.run_move(1, LEG):
+                out["legs"].append({"leg": "push_home", "result": "error"})
+            else:
+                rh = wait_axis(bus, 1, T_LEG, cancel, guard=_start_guard(LEG))
+                if rh["result"] == "timeout":
+                    bus.estop(1)                # 回原位超时: 别让它接着跑
+                out["legs"].append({"leg": "push_home", **rh})
         return out
 
     # 第二阶段: 推拉回右限位 与 升降 同时
@@ -444,7 +537,7 @@ def job_cycle(bus, cancel, args):
         return out
     t0 = time.time()
     pending = {}
-    guards, stuck_since = {}, {}
+    guards, stuck_since, ran = {}, {}, {}
     if ok1:
         pending["push_right"] = 1
         guards["push_right"] = _start_guard(LEG)
@@ -464,7 +557,9 @@ def job_cycle(bus, cancel, args):
                 bus.estop(a)
                 out["legs"].append({"leg": name, "result": "comms"})
                 del pending[name]
-            elif not (st & 0x04):
+            elif st & 0x04:
+                ran[name] = True
+            else:
                 di = bus.read_reg(a, 6)
                 g = guards.get(name, 0)
                 if g and di is not None and (di & g):
@@ -477,6 +572,9 @@ def job_cycle(bus, cancel, args):
                                             "why": "未启动: 仍停在起点侧限位"})
                         del pending[name]
                     continue
+                if (not ran.get(name) and time.time() - t0 < START_GRACE_S
+                        and not (di is not None and di & 0x06)):
+                    continue     # 刚触发, 驱动器可能还没置"运行中"(见 START_GRACE_S): 再等等
                 if di is not None and (di & 0x02):
                     r = "limit_pos"
                 elif di is not None and (di & 0x04):
@@ -545,7 +643,10 @@ class Server:
         except Exception:
             print(f"[{time.strftime('%H:%M:%S')}] 客户端已断开, 动作结果: {done['cmd']} ok={done['ok']}")
         print(f"[{time.strftime('%H:%M:%S')}] 完成 {cmd}#{rid} ok={done['ok']} {done['ms']}ms "
-              + " ".join(f"{l['leg']}:{l['result']}" for l in done.get("legs", [])))
+              + " ".join(f"{l['leg']}:{l['result']}"
+                         + (f"({l['why']})" if l.get('why') else "")      # 2026-12-09: 带上原因
+                         + ("(重推到位)" if l.get('retry') and l['result'] in SAFE_END else "")
+                         for l in done.get("legs", [])))
 
     def start_job(self, req, ws):
         with self.lock:

@@ -61,6 +61,12 @@ const API = {
   ivHookSet:     (url) => post('/api/intervention/webhook', { webhook_url: url }),
   // 流水线因某袋不可达挂起时,人工确认继续(跳过这袋吸下一袋)
   flManualResume: (b) => post('/api/flow/manual_check/resume', b || {}),
+  // 告警中心(2026-12-09): 上面 iv*/flManualResume 的正式接口。服务还没重启到新版时
+  // 这几个是 404 —— 调用处(alFetch / alPost)据状态码自动回退到上面那几个旧接口
+  alGet:     () => fetch('/api/alerts').then(r => r.ok ? r.json()
+    : Promise.reject(Object.assign(new Error('HTTP ' + r.status), { status: r.status }))),
+  alAck:     (b) => post('/api/alerts/ack', b || {}),
+  alResume:  (b) => post('/api/alerts/resume', b || {}),
   flConfigGet:   () => fetch('/api/flow/config').then(r => r.json()),
   flConfigSet:   (b) => post('/api/flow/config', b),
   flCutterStatus: () => fetch('/api/flow/cutter/status').then(r => {
@@ -158,7 +164,11 @@ async function post(url, body) {
                                 body: JSON.stringify(body) });
   let data = {};
   try { data = await r.json(); } catch {}
-  if (!r.ok) throw new Error(data.detail || r.statusText);
+  if (!r.ok) {
+    const e = new Error(data.detail || r.statusText);
+    e.status = r.status;          // 调用方据 HTTP 状态码兜底(如新接口 404 → 回退旧接口)
+    throw e;
+  }
   return data;
 }
 
@@ -1425,17 +1435,48 @@ document.getElementById('pkTeachAlign').addEventListener('click', async () => {
   } catch (e) { toast('校正失败: ' + e.message, 'error'); }
 });
 
-// ===== 人工干预信号(全局横幅) =====
-// 吸取/流水线遇到不能自动处理的情况(如整箱某袋直线规划不可达,不退回分段走廊)时
-// 后端发出信号;这里 2s 轮询一次,弹出/更新横幅,点「已处理」才清除。
-// 流水线里的不可达不停线: 流水线挂起等人工(flow_hold 非空),横幅改显示
-// 「继续」—— 点了才放行: 跳过这袋、重扫后吸下一袋。挂起时不给点「已处理」
-// (那会消警但流水线还在等)。外部系统调 POST /api/flow/manual_check/resume 等效。
-// 外部系统接线: 轮询 GET /api/intervention(或 /api/health 的 intervention 字段),
-// 或在物料检测页配 webhook(触发时 POST JSON 过去)。
-let ivShownId = 0;                 // 横幅当前显示的信号 id(ack/继续时带上,防止误清/误放行更新的信号)
+// ===== 告警中心(全局横幅) =====
+// 后端 alert_center.py 汇全系统的警报,两级:
+//   warn  预警(黄): 提前知会,不停机、不用确认(条件解除了自动消失)—— 如"料量不够下一轮"
+//   alarm 警报(红): 要人处理 —— 某袋不可达 / 没有可吸目标 / 裁剪机构·电磁阀故障 /
+//         异常停线 / 启动被拦 …
+// 带暂停(hold)的 alarm = 有环节正**暂停**等人工(流水线挂起,臂停在当前位): 横幅给那一步
+// 专属的「继续」(重扫 / 重发这一步 / 跳过这袋 / 重新启动 …),点了才放行;暂停中不给点
+// 「已处理」(那会消警但环节还在等)。alarm 级响铃(可静音),直到处理。
+// 外部系统等效接口: 轮询 GET /api/alerts,处理完 POST /api/alerts/resume。
+// 兼容: 服务还没重启到新版时 /api/alerts 是 404 —— 自动回退旧的 /api/intervention 与
+// /api/flow/manual_check/resume(单条信号 + flow_hold 的旧字段)。这里 2s 轮询。
+let ivShownId = 0;          // 横幅当前显示的信号 id(ack/继续时带上,防误清/误放行更新的信号)
 let ivPollBusy = false;
-let ivHold = null;                 // 最近一次轮询到的流水线挂起(null=没在等人工)
+let ivHold = null;          // 最近一次轮询到的、带「继续」的暂停({signal_id, label, fix, …});null=没有
+let ivHasAlarm = false;     // 当前有 alarm 级警报(响铃用)
+let alAudio = null;         // 响铃用的 AudioContext(第一次响时才建)
+let alMuted = false;        // 静音(记在浏览器里)
+try { alMuted = localStorage.getItem('tl_alert_sound') === 'off'; } catch (e) { /* 无存储: 默认开 */ }
+
+async function alFetch() {                  // 新接口不在(404)→ 回退旧接口
+  try { return await API.alGet(); } catch (e) { return API.ivGet(); }
+}
+async function alPost(newCall, oldCall) {   // 同上: 新接口 404 才回退,别的错误照抛
+  try { return await newCall(); } catch (e) {
+    if (e && e.status === 404) return oldCall();
+    throw e;
+  }
+}
+// 旧接口的形状(单条 signal + flow_hold)→ 统一成 {list: 活跃警报, held: 暂停中的环节}
+function alNormalize(r) {
+  r = r || {};
+  // 列表的键名: /api/alerts 是 active(数组);旧接口 active 是布尔、列表在 alerts;
+  // 更旧的只有单条 signal
+  const list = Array.isArray(r.active) ? r.active
+    : (Array.isArray(r.alerts) ? r.alerts : (r.signal ? [r.signal] : []));
+  const fh = r.flow_hold;
+  const held = Array.isArray(r.paused) ? r.paused : (fh ? [{
+    signal_id: fh.signal_id, owner: 'flow', label: '▶ 继续(跳过这袋)',
+    fix: `继续后将跳过袋 ${fh.label || '?'}(本次运行不再吸它),重新扫描后按顺序吸下一袋。`,
+    waited_s: fh.waited_s }] : []);
+  return { list, held };
+}
 
 function ivSubLine(s) {
   const b = s.bag || {};
@@ -1447,7 +1488,8 @@ function ivSubLine(s) {
   const src = { flow: '流水线', pick: '物料检测页', manual: '手动测试' }[s.source] || s.source || '-';
   parts.push(`来源:${src}`);
   if (s.reason) parts.push(`原因:${s.reason}`);
-  parts.push(`时间:${s.created_at || '-'} · 信号#${s.id}`);
+  parts.push(`时间:${s.created_at || '-'}` + (s.count > 1 ? `(第 ${s.count} 次提醒)` : '')
+             + ` · 信号#${s.id}`);
   return parts.join(' | ');
 }
 
@@ -1455,27 +1497,41 @@ async function ivPoll() {
   if (ivPollBusy) return;
   ivPollBusy = true;
   try {
-    const r = await API.ivGet();
-    const s = r.active ? r.signal : null;
-    const hold = r.flow_hold || null;        // 流水线正因这条信号挂起
-    ivHold = hold;
+    const { list, held } = alNormalize(await alFetch());
+    const s = list[0] || null;              // 后端已按严重程度排好: 只显示最严重的一条
+    ivHold = held[0] || null;
+    ivHasAlarm = !!s && (s.level || 'alarm') === 'alarm';
     const el = document.getElementById('ivBanner');
-    if (!s && !hold) {
+    if (!s && !ivHold) {
       el.style.display = 'none';
       return;
     }
-    // 没有活跃信号却仍在挂起(信号被外部 ack 掉了): 横幅照样要出来给「继续」
+    const level = ivHasAlarm ? 'alarm' : 'warn';
+    el.className = 'iv-banner ' + level;
+    document.getElementById('ivIco').textContent = level === 'alarm' ? '🚨' : '⚠️';
+    // 没有活跃信号却仍在挂起(信号被外部清掉了): 横幅照样要出来给「继续」
     document.getElementById('ivMsg').textContent = s
-      ? (s.message || '需要人工干预')
-      : `流水线暂停中: 袋 ${hold.label || '?'} 直线规划不可达,等人工确认`;
-    document.getElementById('ivSub').textContent = (s ? ivSubLine(s) : '')
-      + (hold ? ` | 流水线已暂停 ${hold.waited_s ?? 0}s` : '');
-    document.getElementById('ivResume').style.display = hold ? '' : 'none';
-    document.getElementById('ivAck').style.display = hold ? 'none' : '';
+      ? (s.message || (level === 'alarm' ? '需要人工处理' : '预警'))
+      : '有环节暂停中,等人工处理';
+    const others = list.slice(1);
+    document.getElementById('ivSub').textContent =
+      (s ? ivSubLine(s) : '')
+      + (ivHold ? ` | 已暂停 ${ivHold.waited_s ?? 0}s` : '')
+      + (others.length ? ` | 另有 ${others.length} 条: `
+           + others.map(x => (x.level === 'warn' ? '⚠ ' : '') + (x.message || '')).join(';')
+           .slice(0, 200) : '');
+    document.getElementById('ivResume').style.display = ivHold ? '' : 'none';
+    document.getElementById('ivResume').textContent = ivHold ? (ivHold.label || '▶ 继续') : '▶ 继续';
+    document.getElementById('ivResume').title = ivHold ? (ivHold.fix || '') : '';
+    // 「停止」只给流水线挂起(启动被拦的"重新启动"不是流水线在跑,没有可停的)
+    document.getElementById('ivStop').style.display =
+      ivHold && ivHold.owner === 'flow' ? '' : 'none';
+    document.getElementById('ivAck').style.display = ivHold ? 'none' : '';
+    document.getElementById('ivAck').textContent = level === 'warn' ? '✔ 知道了' : '✔ 已处理';
     el.style.display = '';
     if (s && s.id !== ivShownId) {
       ivShownId = s.id;
-      toast(s.message || '需要人工干预', 'error');
+      toast((level === 'warn' ? '' : '') + (s.message || '需要人工处理'), level === 'warn' ? '' : 'error');
     }
   } catch (e) {                                   // 轮询失败不打扰操作
   } finally {
@@ -1485,28 +1541,78 @@ async function ivPoll() {
 setInterval(ivPoll, 2000);
 ivPoll();
 
+// ---- 响铃: 有 alarm 级警报时每 4s 响一串,直到处理(预警不响) ----
+function alBeep() {
+  try {
+    const AC = typeof window !== 'undefined' && (window.AudioContext || window.webkitAudioContext);
+    if (!AC) return;                              // 不支持/非浏览器环境(离线测试)
+    if (!alAudio) alAudio = new AC();
+    if (alAudio.state === 'suspended') alAudio.resume();
+    const t0 = alAudio.currentTime;
+    for (let k = 0; k < 3; k++) {                 // 三短声
+      const o = alAudio.createOscillator(), g = alAudio.createGain();
+      o.type = 'square'; o.frequency.value = 880;
+      g.gain.setValueAtTime(0.0001, t0 + k * 0.22);
+      g.gain.exponentialRampToValueAtTime(0.10, t0 + k * 0.22 + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + k * 0.22 + 0.15);
+      o.connect(g); g.connect(alAudio.destination);
+      o.start(t0 + k * 0.22); o.stop(t0 + k * 0.22 + 0.16);
+    }
+  } catch (e) { /* 没声卡/浏览器还没允许出声: 不打扰 */ }
+}
+function alSetSound(on) {
+  alMuted = !on;
+  try { localStorage.setItem('tl_alert_sound', on ? 'on' : 'off'); } catch (e) { /* 记不住就只管这次 */ }
+  const b = document.getElementById('ivSound');
+  b.textContent = on ? '🔊' : '🔇';
+  b.title = on ? '警报响铃: 开(点此静音)' : '警报响铃: 已静音(点此打开)';
+}
+alSetSound(!alMuted);
+setInterval(() => { if (ivHasAlarm && !alMuted) alBeep(); }, 4000);
+if (document.addEventListener) {                 // 浏览器只允许用户点过之后出声: 首次点击解锁
+  document.addEventListener('pointerdown', () => {
+    try { if (alAudio && alAudio.state === 'suspended') alAudio.resume(); } catch (e) { /* ignore */ }
+  }, { passive: true });
+}
+
+document.getElementById('ivSound').addEventListener('click', () => {
+  const on = alMuted;                            // 当前静音 → 这次是打开
+  alSetSound(on);
+  if (on) alBeep();                              // 立刻响一声试铃(点击手势内才允许出声)
+});
+
 document.getElementById('ivAck').addEventListener('click', async () => {
   try {
-    const r = await API.ivAck(ivShownId ? { signal_id: ivShownId } : {});
-    toast(r.cleared ? '已标记为处理完成' : (r.note || '当前无待处理信号'),
-          r.cleared ? 'success' : '');
-    ivShownId = 0;
+    const r = await alPost(() => API.alAck(ivShownId ? { signal_id: ivShownId } : {}),
+                           () => API.ivAck(ivShownId ? { signal_id: ivShownId } : {}));
+    const cleared = Array.isArray(r.cleared) ? r.cleared.length > 0 : !!r.cleared;
+    toast(cleared ? '已标记为处理完成' : (r.note || '当前无待处理警报'),
+          cleared ? 'success' : '');
+    if (cleared) ivShownId = 0;      // 没清掉(如暂停中不能只消警): 别清标记,否则同一条会重复弹提示
     ivPoll();
   } catch (e) { toast('清除失败: ' + e.message, 'error'); }
 });
 
 document.getElementById('ivResume').addEventListener('click', async () => {
-  // 放行后臂会重新动: 先确认手已离开
-  if (ivHold && !confirm(`继续流水线?\n将跳过袋 ${ivHold.label || '?'}(本次运行不再吸),`
-                         + '重新扫描后按顺序吸下一袋。\n请确认手已离开工作区、箱内没有异物。')) return;
+  // 放行后臂/机构可能重新动: 先把"放行前要做什么"摆出来,确认手已离开
+  const h = ivHold;
+  if (h && !confirm(`${h.title ? h.title + '\n' : ''}继续?\n${h.fix || ''}\n请确认手已离开工作区、机构行程内没有异物。`)) return;
   try {
-    const r = await API.flManualResume(ivShownId ? { signal_id: ivShownId } : {});
-    toast(r.resumed ? `已继续:跳过 ${r.label || '这袋'},重扫后吸下一袋`
-                    : (r.note || '未放行'),
+    const r = await alPost(() => API.alResume(h ? { signal_id: h.signal_id } : {}),
+                           () => API.flManualResume(ivShownId ? { signal_id: ivShownId } : {}));
+    // 「继续(重新扫描)」→ 重新扫描;「重新启动流水线」原样
+    const what = ((h && h.label) || '').replace(/^▶\s*/, '').replace(/^继续\((.*)\)$/, '$1');
+    toast(r.resumed ? ('已继续: ' + (what || '已放行')) : (r.note || '未放行'),
           r.resumed ? 'success' : 'error');
-    ivShownId = 0;
+    if (r.resumed) ivShownId = 0;    // 被拒(机构还在动等): 警报还在,别让它重复弹提示
     ivPoll();
   } catch (e) { toast('继续失败: ' + e.message, 'error'); }
+});
+
+document.getElementById('ivStop').addEventListener('click', async () => {
+  if (!confirm('停止流水线?\n挂起中的环节在当前位收尾(臂停在当前位),本次运行结束;处理完需要重新启动。')) return;
+  try { toast((await API.flStop()).note || '已请求停止', 'success'); }
+  catch (e) { toast('停止失败: ' + e.message, 'error'); }
 });
 
 async function ivHookRefresh() {
@@ -1525,7 +1631,7 @@ document.getElementById('ivHookSave').addEventListener('click', async () => {
 document.getElementById('ivHookTest').addEventListener('click', async () => {
   try {
     await API.ivTest();
-    toast('测试信号已发出', 'success');
+    toast('测试警报已发出', 'success');
     ivPoll();
   } catch (e) { toast('发送失败: ' + e.message, 'error'); }
 });
@@ -2563,7 +2669,7 @@ const FL_PICK_STEPS = [
 // —— 夹在 A1 与 A2 之间,每轮 2 次。行格式见 flAutoBox 的 lines。
 const FL_PICK_STEPS_CUT = [
   ['时机', 'A1 到位后开始,每轮 2 次(第①摞、第②摞)'],
-  ['① 物料检测', '原位稳一稳后直接取帧 → YOLO+深度 → 基座系定位/分层,选最高层队首(没检到目标 = 停线)'],
+  ['① 物料检测', '原位稳一稳后直接取帧 → YOLO+深度 → 基座系定位/分层,选最高层队首(没检到目标/取帧出错 = 暂停等补料或修相机,处理后「继续」重扫;料量不够本轮/本次运行所需 = 黄色预警,不暂停)'],
   ['② 移到物料上方+下降', '路径沿用『物料检测』页设置: 一键直达=一段直线(不可达自动退分段走廊)/ 分段走廊=升越顶→转姿态→水平→降'],
   ['③ 下压', '沿吸嘴轴向(工具Z+)压入 press_mm(页面设置 0 则跳过)'],
   ['④ 吸取', '真空方式沿用『物料检测』页设置'],
@@ -2583,6 +2689,7 @@ const FL_PHASE_LABEL = {
   pbvs_goto_obs: '启动PBVS·回观察位',
   wait_pbvs_cal: '等右臂校准完(校准期间左臂不动)',
   wait_manual_check: '等人工确认(袋不可达·已暂停)', rescan: '人工确认后重扫',
+  wait_no_target: '等补料(无可吸目标·已暂停)', wait_alert: '等人工处理故障(已暂停)',
   wait_empty: '等中间件空', wait_filled: '等中间件有料', wait_center: '等中心区空闲',
   idle: '空闲', aborted: '已软停', failed: '失败',
 };
@@ -3517,6 +3624,8 @@ function flCutterRender(cfg) {
   document.getElementById('flCutUrl').value = c.ws_url || '';
   document.getElementById('flCutMid').value = c.middle_revs ?? 11;
   document.getElementById('flCutSpd').value = c.push_speed_rpm ?? 0;
+  const flCr = document.getElementById('flCutRetry');   // 去程丢步后重推速度 %推速(2026-12-09)
+  if (flCr) flCr.value = c.retry_speed_pct ?? 50;
   document.getElementById('flCutLspd').value = c.lift_speed_rpm ?? 0;
   flCutLspdHint();
   Object.assign(FL_PHASE_LABEL, FL_PHASE_LABEL_NORMAL);
@@ -3542,13 +3651,15 @@ document.getElementById('flCutSave').addEventListener('click', async () => {
     // 升速高于实测堵转值: 保存前确认一次(防手滑; 想试高速点确定即可,后端不拦)
     const lv = +document.getElementById('flCutLspd').value || 0;
     if (lv > 300 && !confirm(`升降速度 ${lv} r/min 高于实测堵转值 300,联动升/降可能中途堵转停线。\n确定保存吗?(建议先用下面的手动按钮单步试)`)) return;
+    const flCrEl = document.getElementById('flCutRetry');   // 页面缓存没跟上(没这个框)就不带这项
     await API.flConfigSet({ cutter: {
       enabled: document.getElementById('flCutEn').checked,
       sim: document.getElementById('flCutSim').checked,
       ws_url: document.getElementById('flCutUrl').value.trim(),
       middle_revs: +document.getElementById('flCutMid').value,
       push_speed_rpm: +document.getElementById('flCutSpd').value,
-      lift_speed_rpm: +document.getElementById('flCutLspd').value } });
+      lift_speed_rpm: +document.getElementById('flCutLspd').value,
+      ...(flCrEl ? { retry_speed_pct: +flCrEl.value } : {}) } });
     toast('裁剪机构配置已存(速度项对手动按钮和下次启动都生效)', 'success');
     flRefresh();
   } catch (e) { toast(e.message, 'error'); }
@@ -3811,8 +3922,11 @@ async function flPoll(force) {
       ['armleft', 'flPhaseL', 'flStatL', 'flLogL'],
       ['armright', 'flPhaseR', 'flStatR', 'flLogR']]) {
       const a = (s.arms || {})[arm] || {};
+      // 挂起(袋不可达/没有可吸目标/裁剪机构·电磁阀故障…,流水线暂停等人工):
+      // 新字段 holds 是全部挂起;旧后端只有 manual_check(最早的一条)
       const waiting = (s.waiting_step && s.waiting_step[arm])
-        || (s.manual_check && s.manual_check.arm === arm);   // 后者: 袋不可达·挂起等人工
+        || ((s.holds || []).some(h => h.arm === arm))
+        || (s.manual_check && s.manual_check.arm === arm);
       const label = (FL_PHASE_LABEL[a.phase] || a.phase || '空闲')
         + (s.arm_sim ? '(臂占位)' : '');   // 裁剪机构测试在跑: 臂没动,只是占位
       flBadge(document.getElementById(ph), false,

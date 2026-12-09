@@ -254,6 +254,10 @@ DEFAULTS: dict = {
         # 时写默认 300)。⚠ 实测 >300 会堵转: 调高前先用手动按钮单步试。
         # 允许 0 或 10~LIFT_SPEED_MAX。
         "lift_speed_rpm": 0.0,
+        # 推杆去程丢步后的重推速度 = 推速 × 这个百分比(2026-12-09)。驱动器是开环:
+        # 负载超过该转速下的力矩就丢步, "走完脉冲自然停"=没推到左限位。Jetson 先按
+        # 这个速度降速重推一次(转速低力矩大), 仍不到才报故障。50=推速 2400 时重推 1200。
+        "retry_speed_pct": 50,
         "push_timeout_s": 90.0,   # 推杆往返(含联动)完成超时
         "lift_timeout_s": 60.0,   # 升降单程完成超时
     },
@@ -262,6 +266,8 @@ DEFAULTS: dict = {
 
 LIFT_SPEED_MAX = 600.0        # 升降速度上限(防手滑; Jetson 端 cycle.lift_speed 同限)
 LIFT_SPEED_STALL = 300.0      # 实测超过这个值升降会堵转 —— 只提醒不拦
+RETRY_PCT_MIN, RETRY_PCT_MAX = 10.0, 100.0   # 重推速度百分比范围(100=不降速)
+JETSON_PUSH_SPEED = 1200.0    # 推速配 0 时 Jetson 服务端用的默认推杆速度
 
 
 def _deep_merge(base: dict, patch: dict) -> dict:
@@ -589,6 +595,12 @@ def update_config(patch: dict) -> dict:
                 raise ValueError("cutter.lift_speed_rpm 需为 0(=沿用 Jetson 默认 300)"
                                  f"或 10~{LIFT_SPEED_MAX:g} r/min")
             cur["lift_speed_rpm"] = v
+        if "retry_speed_pct" in c:
+            v = float(c["retry_speed_pct"])
+            if not (RETRY_PCT_MIN <= v <= RETRY_PCT_MAX):
+                raise ValueError(f"cutter.retry_speed_pct 需为 {RETRY_PCT_MIN:g}~"
+                                 f"{RETRY_PCT_MAX:g}(去程丢步后重推速度占推速的百分比)")
+            cur["retry_speed_pct"] = v
         for k in ("push_timeout_s", "lift_timeout_s"):
             if k in c:
                 cur[k] = float(min(max(float(c[k]), 5.0), 300.0))
@@ -1167,11 +1179,26 @@ def _cutter_readiness(cc: dict) -> tuple[list[str], list[str]]:
     else:
         import cutter_client as _cc
         try:
-            _cc.probe(str(cc.get("ws_url", "")), timeout=2.5)
+            st = _cc.probe(str(cc.get("ws_url", "")), timeout=2.5)
         except Exception as e:                               # noqa: BLE001
             missing.append(f"裁剪机构 {e} —— 检查 Jetson"
                            f"({cc.get('ws_url')}) 上 ws_control.py"
                            " 是否在跑")
+        else:
+            # 连得上 ≠ 控得了(2026-12-09): USB-485 掉线后旧句柄失效、驱动器
+            # 没电时 ws 照样应答,只是状态包里读不到升降位置 —— 旧版只连 ws,
+            # 流水线会跑起来、到裁剪那一步才报控不了。这里只读不动机器;
+            # 真正的"能不能控 + 不在位先归位"在启动入口的 cutter_client.preflight
+            lift = st.get("lift")
+            if not isinstance(lift, dict):
+                missing.append("裁剪机构驱动器无应答(ws 通,但状态包里没有"
+                               "升降位置) —— 485 串口异常或驱动器没应答: "
+                               "查机构电箱供电/急停/485 线,或重启 Jetson 的 "
+                               "ws-control")
+            elif lift.get("pos") is None:
+                missing.append("裁剪机构驱动器无应答(ws 通,但读不到升降位置)"
+                               " —— 查机构电箱供电/急停/485 线,或重启 Jetson "
+                               "的 ws-control")
     return missing, warnings
 
 
