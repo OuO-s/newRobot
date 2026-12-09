@@ -23,6 +23,38 @@ MOTION_TIMEOUT = 8.0         # 非阻塞运动指令超时(秒)
 # 不可达自动回落 :8000。goal 已发出的一律不回落(防双发)。
 BRIDGE_URL = os.environ.get("TL_BRIDGE_URL", "http://127.0.0.1:7101")
 
+# 自动吸取的笛卡尔 IK 段(pick_flow._run_seg / flow.move_target)下发给桥的运动
+# 参数(2026-12-09)。两件事都是对付 12-08 版厂商栈:
+#   waypoint_dwell_s=0  连续平滑过点。不带的话桥沿用厂商配置
+#       streaming_waypoint_dwell_s=0.02,厂商库的"连续过点+驻留"其实是"相邻
+#       路点逐段起停 + 每点驻留":一条逆解直线 11~21 个路点 = 走 10~20 段停
+#       10~20 次(下探 wps=11 = 10 小步,回位从抬起点出发 wps=6 = 5 大步)。
+#       旧固件约 4 倍速跑完看不出来,新固件按时间轴执行后肉眼可见。
+#   plan_speed_cap      插值限速按 min(全局速度, cap%) 取,关节峰值 ≈1.8×cap。
+#       fd_arm_server 新增跟踪误差监控: 允许误差 = 3° + 0.12s × 该关节当时
+#       指令速度,从高速刹车时臂的滞后(≈0.1s×速度)没消而超限 → 轨迹被掐断
+#       (tracking fault)。12-09 实测:关节峰值 ≤~63°/s 的 75 段 0 故障,
+#       ≥~70°/s 间歇触发。set_speed 仍发原速,这里只压计划。
+#       数值取自『物料检测』页的"吸取限速%"(pick_store 配置 plan_speed_cap,
+#       默认 35;网页改了保存即生效,不用重启)。40%=72°/s 偏险;30%=54°/s 更稳。
+# 示教关节回放、手动点动/转姿态/到目标 都不传 —— 保持原行为。
+PICK_SMOOTH_KW = {"waypoint_dwell_s": 0.0}
+
+
+def pick_cartesian_kw(plan_speed_cap=None) -> dict:
+    """自动吸取笛卡尔段下发给桥的运动参数(平滑过点,可选计划限速)。
+
+    plan_speed_cap=None → 不限速(只平滑);给了数值 → 插值限速取
+    min(全局速度, 该值)。cap<=0 视为不限。"""
+    kw = dict(PICK_SMOOTH_KW)
+    try:
+        cap = int(round(float(plan_speed_cap)))
+    except (TypeError, ValueError):
+        cap = 0
+    if cap > 0:
+        kw["plan_speed_cap"] = max(1, min(cap, 100))
+    return kw
+
 
 class RobotError(Exception):
     """机器人接口业务失败或通信失败。"""
@@ -378,20 +410,32 @@ class TianlianRobot:
 
     def move_robotarm_traj(self, robot_name: str, trajectory_deg: list[list[float]],
                            block: int = 1, timeout: float = 30.0,
-                           speed: int = 15) -> dict:
+                           speed: int = 15,
+                           waypoint_dwell_s: float | None = None,
+                           plan_speed_cap: int | None = None) -> dict:
         """关节空间轨迹运动。trajectory 每点为 N 个关节角(度)。
 
         快路径(2026-11-05):经桥运动代理直发 follow action(插值在桥内
         用厂商库完成,起点取 /joint_states 缓存),绕开 :8000 的 5 次 DDS
-        往返;代理不可达自动回落。goal 已发出(stage=result)绝不回落。"""
+        往返;代理不可达自动回落。goal 已发出(stage=result)绝不回落。
+
+        下面两个参数只在桥路径生效,None = 不带(沿用厂商默认)。自动吸取的
+        笛卡尔 IK 段经 pick_cartesian_kw() 生成;示教关节回放、手动点动都不传。
+        """
+        body = {
+            "arm": robot_name,
+            "trajectory_deg": [[float(v) for v in pt]
+                               for pt in trajectory_deg],
+            "speed": int(speed), "timeout": float(timeout), "block": 1,
+        }
+        if waypoint_dwell_s is not None:
+            body["waypoint_dwell_s"] = max(0.0, float(waypoint_dwell_s))
+        if plan_speed_cap:
+            body["plan_speed_cap"] = int(plan_speed_cap)
         if block:
             try:
-                r = _bridge_post("/arm/move_traj", {
-                    "arm": robot_name,
-                    "trajectory_deg": [[float(v) for v in pt]
-                                       for pt in trajectory_deg],
-                    "speed": int(speed), "timeout": float(timeout), "block": 1,
-                }, read_timeout=float(timeout) * 2.0 + 30.0)
+                r = _bridge_post("/arm/move_traj", body,
+                                 read_timeout=float(timeout) * 2.0 + 30.0)
                 if r.get("stage") == "result":
                     if not r.get("ok"):
                         raise RobotError(f"跟随轨迹失败: "

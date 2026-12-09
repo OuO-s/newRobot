@@ -60,7 +60,7 @@ import pick_store
 import speed_store
 from cartesian import IkServer, plan_cartesian_path
 from depth_provider import DepthError, DepthProvider
-from robot_client import RobotError, TianlianRobot
+from robot_client import RobotError, TianlianRobot, pick_cartesian_kw
 
 POSE_PORT = 7100
 SETTLE_MAX_DQ_DEG = 30.0   # 返回终点收拢关节位形的最大允许位形差(超过=换过解枝,不动)
@@ -671,9 +671,13 @@ class PickJob:
                     traj = self._plan_seg(pos, rpy)
                 except RobotError as e:
                     raise _PlanFail(str(e)) from e
+            # 笛卡尔 IK 段: 平滑过点 + 计划限速(限速值 = 本页"吸取限速%",
+            # cfg["plan_speed_cap"];见 robot_client.pick_cartesian_kw)。
+            # 关节回放(_replay_joints / scan_once)不带,保持厂商默认。
             self.robot.move_robotarm_traj(
                 self.arm, traj, 1,
-                cfg["move_timeout_s"], speed_store.get_speed(self.arm))
+                cfg["move_timeout_s"], speed_store.get_speed(self.arm),
+                **pick_cartesian_kw(cfg.get("plan_speed_cap")))
             now = self._end_pose()["position"]
             dxy = math.hypot(now[0] - pos[0], now[1] - pos[1])
             dz = abs(now[2] - pos[2])

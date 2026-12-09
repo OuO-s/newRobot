@@ -131,7 +131,8 @@ class FakeRobot:
         self.q = list(A1_Q)
         self.trajs = []
 
-    def move_robotarm_traj(self, arm, traj, block, timeout, speed):
+    def move_robotarm_traj(self, arm, traj, block, timeout, speed, **kw):
+        # **kw: 笛卡尔 IK 段会带 waypoint_dwell_s/plan_speed_cap(2026-12-09),替身忽略
         assert arm == "armleft"
         self.trajs.append([[float(v) for v in pt] for pt in traj])
         self.q = [float(v) for v in traj[-1]]

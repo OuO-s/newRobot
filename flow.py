@@ -148,7 +148,7 @@ from pick_flow import (PickUnreachableError, bag_upside_down,
                        lift_target, per_bag_residual,
                        quat_to_R, quat_to_rpy_deg, R_to_rpy_deg,
                        rpy_deg_to_R, same_pose, scan_once, T_from)
-from robot_client import RobotError, TianlianRobot
+from robot_client import RobotError, TianlianRobot, pick_cartesian_kw
 
 
 def _wrap180(deg: float) -> float:
@@ -1142,6 +1142,13 @@ class ArmLoop:
         axis_fallback=True(闸门修正等纯平移段): IK 规划失败(跳解
         护栏/求解失败/不可达)时降级 HTTP 轴平移,见 _axis_fallback_move。"""
         mv = self._mv_cfg()
+        # 笛卡尔 IK 段一律平滑过点;计划限速只给左臂(吸取页"吸取限速%",
+        # pick_store 配置 plan_speed_cap)—— fd_arm_server 的跟踪误差监控
+        # 在左臂下探的高速刹车处掐断过轨迹(tracking fault),右臂没这个问题,
+        # 不额外压速(否则右臂闸门修正/重锚放置会被一并拖慢)。
+        cart_kw = pick_cartesian_kw(
+            pick_store.load_config().get("plan_speed_cap")
+            if self.arm == "armleft" else None)
         xy_t = (float(tol_xy_mm) if tol_xy_mm
                 else float(mv["xy_res_tol_mm"]))
         z_t = float(tol_z_mm) if tol_z_mm else float(mv["z_res_tol_mm"])
@@ -1178,8 +1185,11 @@ class ArmLoop:
                 err = RobotError(f"{name}: 逆解未返回轨迹")
                 err.plan_failed = True
                 raise err
+            # 笛卡尔 IK 段(下探/下压/上抬/回位/闸门修正): 平滑过点;左臂再带
+            # 计划限速(见上方 cart_kw)。示教动作回放 _traj 不带。
             self.robot.move_robotarm_traj(self.arm, traj, 1,
-                                          mv["move_timeout_s"], spd)
+                                          mv["move_timeout_s"], spd,
+                                          **cart_kw)
             now = self.end_pose()["position"]
             dxy = float(np.hypot(now[0] - pos_m[0], now[1] - pos_m[1])) * 1000
             dz = abs(now[2] - pos_m[2]) * 1000

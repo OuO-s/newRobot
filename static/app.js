@@ -1209,6 +1209,7 @@ async function pkRefreshCfg() {
     document.getElementById('pkLayerMm').value = c.layer_mm ?? 25;
     document.getElementById('pkPress').value = c.press_mm ?? 0;
     document.getElementById('pkLift').value = c.lift_mm ?? 0;
+    document.getElementById('pkPlanCap').value = c.plan_speed_cap ?? 35;
     document.getElementById('pkHold').value = c.hold_s ?? 2;
     document.getElementById('pkVacuum').value = (c.vacuum || {}).mode || 'manual';
     pkBadge('pkScanBadge', !!c.scan_pose,
@@ -1236,6 +1237,7 @@ document.getElementById('pkSaveCfg').addEventListener('click', async () => {
     layer_mm: +document.getElementById('pkLayerMm').value,
     press_mm: +document.getElementById('pkPress').value,
     lift_mm: +document.getElementById('pkLift').value,
+    plan_speed_cap: +document.getElementById('pkPlanCap').value,
     hold_s: +document.getElementById('pkHold').value,
     vacuum: { mode: document.getElementById('pkVacuum').value },
   };

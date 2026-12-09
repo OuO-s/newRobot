@@ -97,7 +97,8 @@ class FakeArm:
         self._next = list(pos), list(rpy)
         return [[0.0] * 7] * 6
 
-    def move_robotarm_traj(self, arm, traj, block, timeout, speed):
+    def move_robotarm_traj(self, arm, traj, block, timeout, speed, **kw):
+        # **kw: 笛卡尔 IK 段会带 waypoint_dwell_s/plan_speed_cap(2026-12-09),替身忽略
         self.trajs.append([list(w) for w in traj])
         if hasattr(self, "_next"):
             self.pos, self.rpy = self._next

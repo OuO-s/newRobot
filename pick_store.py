@@ -40,6 +40,14 @@ DEFAULTS: dict = {
     "max_press_mm": 10.0,
     "lift_mm": 0.0,              # 吸完上抬: 下压的反方向(工具Z−),0=不抬
                                   # (2026-12-04;上限见 pick_flow.LIFT_MAX_MM)
+    "plan_speed_cap": 35,        # 吸取笛卡尔段的计划限速%(2026-12-09):
+                                  # 下探/下压/上抬/回位 连续平滑运动,插值限速取
+                                  # min(全局速度, 此值)。压低它是为了不触发
+                                  # fd_arm_server 的跟踪误差监控(从高速刹车时
+                                  # 掐断轨迹=tracking fault): 关节峰值≈1.8×此值
+                                  # (35→63°/s,实测安全带;40→72°/s 偏险)。
+                                  # 值大=快但可能卡住,值小=稳但慢。只影响左臂
+                                  # 吸取段,网页速度%不变。
     "hold_s": 2.0,               # 到位保持(外部接真空窗口)
     "ghost_min_z_mm": 200.0,     # 近距鬼影(检测到自家夹爪)拒收线
     "layer_mm": 25.0,            # 层高差聚类阈值(左臂基座 Y 轴)
@@ -73,6 +81,7 @@ _CLAMP = {
     "cruise_clearance_mm": (10.0, 150.0),
     "press_mm": (0.0, 10.0),
     "lift_mm": (0.0, 150.0),
+    "plan_speed_cap": (5, 100),
     "hold_s": (0.0, 30.0),
     "ghost_min_z_mm": (50.0, 1000.0),
     "layer_mm": (5.0, 100.0),
@@ -124,7 +133,7 @@ def update_config(patch: dict) -> dict:
         if k in _CLAMP and isinstance(v, (int, float)):
             lo, hi = _CLAMP[k]
             v = float(min(max(float(v), lo), hi))
-            if k in ("speed", "bags_per_layer"):
+            if k in ("speed", "bags_per_layer", "plan_speed_cap"):
                 v = int(round(v))
         if k == "cam_role" and v not in ("left", "head", "right"):
             raise ValueError("cam_role 只能是 left/head/right")

@@ -423,6 +423,7 @@
           <label title="分层阈值:同一层里袋的高度差要小于它,相邻层的高度差要大于它(实测同层≤8mm、层距≈45mm)">分层阈值mm <input id="pkLayerMm" type="number" min="5" max="100" step="1" value="25" size="3" /></label>
           <label>下压mm <input id="pkPress" type="number" min="0" max="10" step="1" value="0" size="3" /></label>
           <label title="吸着袋后沿下压的反方向(吸嘴轴向上)抬起这么多毫米,再做返回;吸取页与流水线共用,0=不抬"><input id="pkLift" type="number" min="0" max="150" step="1" value="0" size="3" /> 上抬mm</label>
+          <label title="吸取的下探/下压/上抬/回位按连续平滑运动下发,规划速度不超过 min(全局速度, 此值)。调高更快,但太高会在刹车时触发跟踪误差监控把轨迹掐断(臂停在原地并停线): 35≈关节 63°/s 是实测安全值,40 偏险,30 更稳更慢。改完点保存即生效,不用重启。只影响左臂吸取,流水线同用。"><input id="pkPlanCap" type="number" min="5" max="100" step="1" value="35" size="3" /> 吸取限速%</label>
           <label>保持s <input id="pkHold" type="number" min="0" max="30" step="0.5" value="2" size="3" /></label>
           <label>真空
             <select id="pkVacuum">

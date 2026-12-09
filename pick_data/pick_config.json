@@ -10,6 +10,7 @@
   "press_mm": 10.0,
   "max_press_mm": 10.0,
   "lift_mm": 56.0,
+  "plan_speed_cap": 90,
   "hold_s": 0.5,
   "ghost_min_z_mm": 200.0,
   "layer_mm": 25.0,

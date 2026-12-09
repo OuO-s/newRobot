@@ -234,6 +234,36 @@ def _arm_motion_cfg():
     return (dt or 0.01), through, dwell
 
 
+def _traj_dwell(body: dict, through: bool, dwell_cfg: float) -> float:
+    """本次轨迹每个路点的驻留时长(s)。
+
+    缺省沿用厂商配置 streaming_waypoint_dwell_s(厂商栈 12-08 版起 = 0.02s,
+    注释原话"便于开环流式底层跟上");非 block 或不连续过点时为 0。
+    调用方可在 body 里带 waypoint_dwell_s 显式指定 —— 自动吸取的笛卡尔 IK 段
+    传 0(见 robot_client.pick_cartesian_kw): 厂商库的"连续过点 + 驻留"实现是
+    "相邻路点逐段插值(起停)+ 每点驻留",一条逆解直线有 11~21 个路点 → 走
+    10~20 段、停 10~20 次。旧固件按约 4 倍速流式执行(4.7s 计划 1.4s 跑完)看
+    不出来;12-09 固件改为按时间轴执行后肉眼可见"一顿一顿"。
+    示教关节回放只有 1~3 个路点,不带,保持厂商默认。(2026-12-09)"""
+    if "waypoint_dwell_s" in body:
+        return max(0.0, float(body.get("waypoint_dwell_s") or 0.0))
+    return dwell_cfg if (body.get("block", 1) and through) else 0.0
+
+
+def _plan_speed(speed: int, body: dict) -> int:
+    """插值限速用的速度百分比: body 带 plan_speed_cap 时取 min(speed, cap)。
+    只影响桥内插值的速度/加速度限值(轨迹变慢变长),set_speed 仍按 speed 发。
+    用途:fd_arm_server 的跟踪误差监控在从高速刹车时会掐断轨迹
+    (允许误差 = 3° + 0.12s × 当时指令速度),把计划压到 cap% 以内规避。
+    不带 = 不限。(2026-12-09)"""
+    cap = body.get("plan_speed_cap")
+    try:
+        cap = int(cap) if cap is not None else 0
+    except (TypeError, ValueError):
+        cap = 0
+    return max(1, min(int(speed), cap)) if cap > 0 else int(speed)
+
+
 def _arm_move_traj(body: dict) -> tuple:
     """轨迹直发:插值(本地)→ follow action(单次)。返回 (http码, dict)。
 
@@ -273,9 +303,10 @@ def _arm_move_traj(body: dict) -> tuple:
     dt, through_cfg, dwell_cfg = _arm_motion_cfg()
     through = body.get("smooth_through")
     through = bool(through) if through is not None else through_cfg
-    dwell = dwell_cfg if (body.get("block", 1) and through) else 0.0
+    dwell = _traj_dwell(body, through, dwell_cfg)
+    plan_speed = _plan_speed(speed, body)        # 插值限速;set_speed 仍用 speed
     try:
-        max_vel, max_acc = motion_limits_from_speed_percent(speed)
+        max_vel, max_acc = motion_limits_from_speed_percent(plan_speed)
         dense = interpolate_trajectory_smooth(
             wps, q_init, max_vel, max_acc, dt=dt,
             through_waypoints=through, waypoint_dwell_s=dwell)
@@ -287,6 +318,7 @@ def _arm_move_traj(body: dict) -> tuple:
         dur = (len(dense) - 1) * dt
         return 200, {"ok": True, "dry_run": True, "points": len(dense),
                      "dt": dt, "duration_s": round(dur, 2),
+                     "waypoint_dwell_s": dwell, "plan_speed": plan_speed,
                      "timeout_s": round(block_timeout_from_trajectory(dense, dt), 1),
                      "first": [round(math.degrees(v), 3) for v in dense[0]],
                      "last": [round(math.degrees(v), 3) for v in dense[-1]]}
@@ -337,6 +369,7 @@ def _arm_move_traj(body: dict) -> tuple:
                       f"err={err:.2f}deg raw_msg={r.message}", flush=True)
     print(f"ARM_PROXY_MOVE {arm} wps={len(wps)} dense={len(dense)} "
           f"dur={(len(dense) - 1) * dt:.1f}s speed={speed} "
+          f"dwell={dwell:g} plan={plan_speed} "
           f"ok={ok} msg={r.message}{';' + note if note else ''}", flush=True)
     return 200, {"ok": ok, "stage": "result",
                  "message": (r.message or "") + (f";{note}" if note else ""),
