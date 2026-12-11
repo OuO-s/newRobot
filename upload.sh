@@ -1,31 +1,58 @@
 #!/usr/bin/env bash
-# 一键上传到 GitHub (newRobot 仓库 chassis-nav 分支)
-# 用法:  ./upload.sh "备注内容"     (备注可省略, 默认=日期)
+# 一键上传到公司 Gitea(默认)
+# 用法:  ./upload.sh "备注内容"            # 推到公司仓库(当前分支)
+#        ./upload.sh --github "备注内容"   # 另外也推到 GitHub
+#        ./upload.sh --main "备注内容"     # 顺便把公司 main 覆盖为当前分支头
+# 公司仓库: http://103.164.32.14:30000/liuzhehao/weilong-robot.git (remote: allrank)
+#          首次推送会提示输入账号/密码
 set -euo pipefail
 cd "$(dirname "$0")"
 
-msg="${1:-$(date +%m-%d) 更新}"
+push_github=0; push_main=0; msg=""
+for a in "$@"; do
+    case "$a" in
+        --github) push_github=1 ;;
+        --main)   push_main=1 ;;
+        *)        msg="$a" ;;
+    esac
+done
+msg="${msg:-$(date +%m-%d) 更新}"
+
 git add -A
 if git diff --cached --quiet; then
-    echo "✅ 没有新改动, 无需上传"
-    exit 0
+    echo "✅ 没有新改动"
+else
+    git commit -m "$msg"
+    echo "📦 本地提交完成: $msg"
 fi
-git commit -m "$msg"
-echo "📦 本地提交完成: $msg"
 
-# GitHub 通道时通时断, 最多重试 5 次
-for i in $(seq 1 5); do
-    echo "== 推送第 $i 次 =="
-    if err=$(GIT_TERMINAL_PROMPT=0 timeout 45 git push 2>&1); then
-        echo "✅ 上传成功"
-        git status -sb | head -1
-        exit 0
+br=$(git rev-parse --abbrev-ref HEAD)
+fail=0
+
+echo "== 推送公司 Gitea ($br) =="
+if timeout 120 git push allrank "$br"; then
+    echo "✅ 公司 Gitea 上传成功"
+    if [ "$push_main" = 1 ]; then
+        if timeout 120 git push allrank "$br:main" --force; then
+            echo "✅ 公司 main 已覆盖为 $br 的最新提交"
+        else
+            echo "❌ 覆盖 main 失败"; fail=1
+        fi
     fi
-    if echo "$err" | grep -q "could not read Username"; then
-        echo "❌ 本机未存 GitHub 凭据。解决方法见 README 或让 Claude 配置 credential.helper"
-        exit 1
-    fi
-    sleep 5
-done
-echo "❌ 推送失败(GitHub 通道不通)。本地提交已保留, 稍后重跑 ./upload.sh 即可(会自动跳过已提交内容)"
-exit 1
+else
+    echo "❌ 公司 Gitea 推送失败(网络或账号问题), 本地提交已保留"; fail=1
+fi
+
+if [ "$push_github" = 1 ]; then
+    echo "== 推送 GitHub ($br) =="
+    for i in $(seq 1 5); do
+        if GIT_TERMINAL_PROMPT=0 timeout 45 git push origin "$br" 2>/dev/null; then
+            echo "✅ GitHub 上传成功"; break
+        fi
+        [ "$i" -eq 5 ] && { echo "⚠ GitHub 推送失败"; fail=1; }
+        sleep 5
+    done
+fi
+
+git status -sb | head -1
+exit $fail
