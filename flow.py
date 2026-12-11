@@ -114,6 +114,23 @@
     时序与真实流水线逐拍一致。吸盘电磁阀默认也只占位(勾"同步动作"才真动)。
     不需要连机器人/相机;前置检查只查裁剪机构(readiness_cutter_test)。
 
+  - B4 分层放料(2026-12-10;右臂双仓投放的延伸): 料仓里第 2 摞要放在第 1 摞
+    上方,同一个仓的 B4 下降放料分两层 —— **原点位=高位**(左仓=B4.waypoints,
+    右仓=B4.bins.tail;第 2 次起走它,也是不启用时的默认行为),『第 1 次(低位)』
+    路点(B4_place.bins.low[仓],网页 B4 动作块里每仓一列单独示教/试跑)只在启用
+    后该仓的第 1 次投放走;第 3 次起沿用高位(料只往上摞)。左右仓各自启用
+    (arms.armright.bins.two_level.L/R,默认关=原行为),双仓投放没启用时不生效。
+    "第几次"= 本次运行里该仓 B4 回放成功的次数(_bin_drops),每次启动从 0 算 ——
+    与轮次/切仓同口径,所以 K=2 + 轮次 4 就是 左低→左高→右低→右高。低位未
+    示教就启用 → 就绪清单拦住启动(运行到那一步才停的话料在爪里);启动PBVS
+    定标时勾了的仓低位路点一并重解。
+
+  - 直线到达(actions.<动作>.linear,2026-12-10;默认关): 开了的动作不走关节
+    插值,各路点按示教位姿走笛卡尔直线(_traj_linear → move_target,与吸取的
+    下探/上抬同一原语)。关节插值在两点间走弧线 —— 右臂在料仓上方 J5≈-3°,
+    B3 末点→B4 点几十毫米的下降要靠 J1/J4/J6 联动,末端会先向外拐;开直线后
+    直上直下。路点已在当前位姿就跳过(零位移)。有闸门Δ锚时仍走重锚。
+
 用户只需要在网页上"添加动作"(记录路点)和"记录对准参考",
 本文件不接触任何具体点位。
 
@@ -143,7 +160,7 @@ from cartesian import (cartesian_delta_move, plan_cartesian_path,
                        _R_to_quat as R_to_quat)
 from depth_provider import DepthError, DepthSession, ensure_ros_env
 from flow_align import MarkerFinder, measure_marker_base
-from pick_flow import (PickUnreachableError, bag_upside_down,
+from pick_flow import (PickUnreachableError, bag_upside_down, row_is_lower,
                        lift_replaces_bag_level,
                        lift_target, per_bag_residual,
                        quat_to_R, quat_to_rpy_deg, R_to_rpy_deg,
@@ -657,6 +674,10 @@ class ArmLoop:
         self.single_shot = False
         # 轮次(start(rounds=N)): 该臂跑满 N 个循环后自动停;None=连续
         self.max_cycles = None
+        # B4 分层放料(2026-12-10): 本次运行各仓已投放次数(B4_place 回放成功
+        # 即 +1)—— 同一仓第 1 次走『第 1 次(低位)』路点,第 2 次起走高位
+        # 的原点位,见 _drop_level。每次启动从 0 算(与轮次/切仓同口径)。
+        self._bin_drops: dict = {"L": 0, "R": 0}
 
     # ------------------------------------------------------------ 基础
     def say(self, msg: str):
@@ -710,11 +731,14 @@ class ArmLoop:
         finally:
             self.runner.handoff.exit_center(self.arm)
 
-    def run_once(self, action: str, bin: str = "L"):
+    def run_once(self, action: str, bin: str = "L", low: bool = False):
         """单动作试跑(网页『▶试跑』):异常处理与循环同款。
-        bin=L/R=双仓动作试跑哪一仓的路线(非双仓动作忽略)。"""
+        bin=L/R=双仓动作试跑哪一仓的路线(非双仓动作忽略)。
+        low(2026-12-10,仅 B4_place 分层放料): True=试跑该仓『第 1 次(低位)』
+        那套路点;False=原点位(高位)。试跑是一次性的临时 ArmLoop,不看投放
+        计数 —— 走哪套由按钮所在列决定。其它动作忽略。"""
         try:
-            self.play_action(action, bin=bin)
+            self.play_action(action, bin=bin, level=1 if low else 2)
         except _Abort:
             self.set_phase("aborted")
             self.say("⛔ 试跑软停,臂停在当前位")
@@ -786,13 +810,46 @@ class ArmLoop:
         """双仓动作的有效回放路点(共享前缀+对应仓尾段,见 flow_store)。"""
         return flow_store.effective_waypoints(act, bin)
 
+    # ---------------------------------------------------------- 分层放料
+    def _two_level_on(self, bin: str) -> bool:
+        """B4 分层放料开关(arms.armright.bins.two_level[bin])。双仓投放没
+        启用 → 恒关(B4 不分仓,也就没有"某仓的第 2 次"这回事)。"""
+        if not self._bins_on():
+            return False
+        tl = ((self.runner.cfg["arms"]["armright"].get("bins") or {})
+              .get("two_level") or {})
+        return bool(tl.get(bin))
+
+    def _drop_level(self, bin: str) -> int:
+        """本仓这一次投放该走哪一层(高度层号): 1=『第 1 次(低位)』路点 /
+        2=高位=原点位。开关没开 → 恒 2(原行为)。开着: 该仓本次运行还没投放
+        过 → 1,之后都是 2(第 3 次起沿用高位 —— 料只往上摞,不会走回低位)。"""
+        if self._two_level_on(bin) and self._bin_drops.get(bin, 0) < 1:
+            return 1
+        return 2
+
+    def _play_level(self, name: str, bin: str, level) -> int:
+        """play_action 的层号(高度层号): 只有 B4_place 分层,其它动作恒 2(=原
+        点位);level 缺省(None)时按本仓已投放次数现算(流水线循环),试跑显式
+        指定 1(低位)/2(高位)。"""
+        if name != flow_store.TWO_LEVEL_ACTION:
+            return 2
+        try:
+            lv = int(self._drop_level(bin) if level is None else level)
+        except (TypeError, ValueError):
+            raise ValueError("level 只能是 1(第 1 次·低位)/2(高位·原点位)") \
+                from None
+        if lv not in (1, 2):
+            raise ValueError("level 只能是 1(第 1 次·低位)/2(高位·原点位)")
+        return lv
+
     # ------------------------------------------------------------ 运动
     def _mv_cfg(self) -> dict:
         return self.runner.cfg["move"]
 
     def play_action(self, name: str, reanchor: bool = False,
                     wp_range=None, bin: str | None = None,
-                    j7_fix: float = 0.0):
+                    j7_fix: float = 0.0, level: int | None = None):
         """示教动作回放: 关节路点序列 + 段后验证补走 + 中途真空触发。
 
         动作配置 vacuum = {"event": "grab"|"release", "at": "start"|k|"end"},
@@ -820,18 +877,46 @@ class ArmLoop:
         在重锚段里目标姿态也绕工具Z 转过去。不带 j7_fix 的下一次回放自然
         把 J7 转回示教值。见模块头"颠倒袋转正"。
 
+        linear(直线到达,2026-12-10;动作级 actions.<名>.linear,默认关): 开了
+        就不走关节插值,各路点按示教位姿走笛卡尔直线(_traj_linear,与吸取
+        下探同一个原语 move_target);与重锚(闸门Δ>0)同时存在时重锚优先
+        (轨迹本来就得整体平移)。长距离转移段不建议开: 关节回放更快更稳。
+
         返回: 本段实际带上的 J7 偏置(度;0.0=没带/动作被跳过)。调用方据此
         决定紧随其后的闸门跳不跳(转正后腕部相机不在原视野)。
+
+        level(分层放料,2026-12-10;高度层号,仅 B4_place 分层,其它动作忽略): 该
+        仓这次投放走哪一层 —— 1=『第 1 次(低位)』路点(B4_place.bins.low[仓])/
+        2=高位=原点位(即上面的 bin 路线)。缺省 None=按本仓本次运行已投放次数
+        现算(_drop_level): 该仓启用时第 1 次 1、第 2 次起 2;没启用恒 2(=原
+        行为)。低位路点为空不按"空动作跳过"处理而是报错 —— 这次本该走低位,
+        跳过等于料带着进了下一动作(正常启动已被就绪清单拦住,这里兜底)。
         """
         meta = flow_store.ACTIONS_META[self.arm][name]
         act = self.runner.cfg["arms"][self.arm]["actions"][name]
         bin = bin or self._cur_bin(name)
+        # 分层放料: 层号缺省按本仓已投放次数现算(_play_level→_drop_level),
+        # 试跑可显式指定;其它动作恒 2(=原点位)
+        level = self._play_level(name, bin, level)
+        low = level == 1
         dual = bin == "R" or (self._bins_on()
                               and name in flow_store.BIN_ACTIONS)
         bin_txt = ("[➡右仓] " if bin == "R" else
                    ("[⬅左仓] " if dual else ""))
-        wps = self._effective_wps(act, bin)
+        if low:
+            bin_txt = ("[➡右仓·第1次低位] " if bin == "R"
+                       else "[⬅左仓·第1次低位] ")
+        wps = (flow_store.low_waypoints(act, bin) if low
+               else self._effective_wps(act, bin))
         if not wps:
+            if low:
+                # 不按"空动作=跳过"处理: 这次本该走低位,跳过等于料带着进了
+                # 下一动作(正常启动已被就绪清单拦住,这里兜底)
+                msg = (f"{name}{bin_txt}分层放料已启用,但该仓『第 1 次(低位)』"
+                       "路点未示教 —— 在示教区 B4 的『⬇…·第 1 次』列补录"
+                       "(臂未动)")
+                self.say(f"✗ {msg}")
+                raise ValueError(msg)
             # 空动作=跳过(2026-11-09:部分示教也要能跑测试;真空触发/
             # 段后对准都挂在本段路点上,一并自然失效)。臂不动。
             self.say(f"{name}: 无路点,跳过(真空/对准随段失效)")
@@ -839,8 +924,10 @@ class ArmLoop:
             self.runner.runlog.event("action_skip", self.arm, action=name,
                                      reason="no_waypoints")
             return 0.0
-        shifted = (self._shifted_wps or {}).get((name, bin))
-        if shifted is None and bin == "R":
+        # 启动PBVS 的平移关节: 低位那套路点另存一份(键=(动作,仓,1))
+        shifted = (self._shifted_wps or {}).get(
+            (name, bin, 1) if low else (name, bin))
+        if shifted is None and bin == "R" and not low:
             # 右仓尾段为空 → effective=左仓路线,平移键也落左仓那份
             shifted = (self._shifted_wps or {}).get((name, "L"))
         if shifted is not None:
@@ -879,6 +966,14 @@ class ArmLoop:
         # 动作级覆盖极少用;缺省=顶栏全局速度(每动作取一次,改了即时生效)
         speed = act.get("speed") or speed_store.get_speed(self.arm)
         vac = act.get("vacuum") or None
+        # 直线到达(动作级,2026-12-10;默认关): 各路点走笛卡尔直线,不走关节插值
+        linear = bool(act.get("linear"))
+        if linear and n_fix:
+            # 颠倒袋转正的那一段按关节回放: 直线规划带不了 180° 的腕部自转
+            # (J7 轴就是吸嘴轴,关节回放里吸嘴位置一个微米不动)
+            linear = False
+            self.say(f"{name}: 本段带颠倒袋转正 —— 按关节回放(『直线到达』"
+                     "这一段不生效)")
         off = None
         if reanchor and self._gate_offset is not None:
             mm = float(np.linalg.norm(self._gate_offset) * 1000.0)
@@ -896,7 +991,7 @@ class ArmLoop:
         self.say((f"{tag}{name}{bin_txt}: 重锚回放 {len(wps)} 点"
                   f"(闸门Δ={np.round(off * 1000.0, 1).tolist()}mm){fix_txt}")
                  if off is not None else
-                 (f"{tag}{name}{bin_txt}: 回放 {len(wps)} 个路点"
+                 (f"{tag}{name}{bin_txt}: {'直线' if linear else ''}回放 {len(wps)} 个路点"
                   + (f"(真空{ '吸' if vac['event'] == 'grab' else '断'}"
                      f" @ {vac.get('at', 'end')})" if vac else "")
                   + fix_txt))
@@ -907,9 +1002,12 @@ class ArmLoop:
                "t_start": flow_runlog.iso(), "speed_pct": speed,
                "waypoints": len(wps),
                "bin": (bin if dual else None),
+               # 分层放料: 这一段走的高度层(B4 恒记 1=低位/2=高位;其余 None)
+               "level": (level if name == flow_store.TWO_LEVEL_ACTION else None),
                "wp_range": (list(wp_range) if wp_range is not None else None),
                "mode": ("sim" if self.SIM else
-                        "reanchor" if off is not None else "joint"),
+                        "reanchor" if off is not None
+                        else "linear" if linear else "joint"),
                # 颠倒袋转正: 本段实际带上的 J7 偏置(度;None=没转)
                "j7_fix_deg": (float(j7_fix) if n_fix else None),
                "startup_shift_mm": ([round(float(v) * 1000.0, 2)
@@ -951,10 +1049,12 @@ class ArmLoop:
                         while m < len(part) - 1 and not part[m].get("wait_s"):
                             m += 1
                         seg = part[k:m + 1]
-                        if off is None:
-                            self._traj(seg, speed, name)
-                        else:
+                        if off is not None:
                             self._traj_reanchor(seg, speed, name, off)
+                        elif linear:
+                            self._traj_linear(seg, speed, name)
+                        else:
+                            self._traj(seg, speed, name)
                         ws = part[m].get("wait_s")
                         if ws:
                             self.say(f"{name}: 点{a + m + 1} 到点,等 {float(ws):g}s")
@@ -997,6 +1097,9 @@ class ArmLoop:
             last = (wps[-1].get("end_pose") or {}).get("position")
             self._taught_end_pos = [float(v) for v in last] if last else None
             self._gate_offset = None             # 消费掉,不串到下一周期
+            if name == flow_store.TWO_LEVEL_ACTION:
+                # 放料成功 = 本仓一次投放: 分层放料据此算该仓下一次是第几次
+                self._bin_drops[bin] = self._bin_drops.get(bin, 0) + 1
             rec.update(status="ok", duration_s=round(time.monotonic() - m0, 3),
                        t_end=flow_runlog.iso(), pose_end=self._pose_snap())
             self.say(f"{name}: {tag}完成 {rec['duration_s']}s"
@@ -1024,6 +1127,11 @@ class ArmLoop:
                               "带不了这么大的腕部自转 —— 转正的那一袋本应"
                               "跳过其后的闸门(见 _gate_or_skip),请核对"
                               "调用点",)
+            elif linear and off is None and isinstance(e, RobotError):
+                # 直线段规划/到位失败: 说清是哪个开关、怎么退回去
+                e.args = (f"{e} —— 本动作开着『直线到达』(各路点走笛卡尔直线,"
+                          "与吸取下探同一种走法),这一段规划或到位失败,臂停在"
+                          f"当前位;可取消 {name} 的『直线到达』改回关节回放",)
             rec.update(status=("abort" if isinstance(e, _Abort) else "error"),
                        error=f"{type(e).__name__}: {e}",
                        duration_s=round(time.monotonic() - m0, 3),
@@ -1129,6 +1237,43 @@ class ArmLoop:
             self.move_target(tgt, rpy, f"{name}·重锚p{i}",
                              tol_xy_mm=mv["place_xy_tol_mm"],
                              tol_z_mm=mv["place_z_tol_mm"], speed=speed)
+
+    def _traj_linear(self, wps: list, speed: int, name: str):
+        """直线回放(动作『直线到达』,2026-12-10): 逐个路点按示教位姿走笛卡尔
+        直线 —— 与吸取的下探/上抬/回位是同一个原语(move_target: IK 直线规划
+        + 段后 FK 验证 + 补走一次)。关节插值回放在两个路点间走的是弧线(料仓
+        上方 J5≈-3°,几十毫米的下降要靠 J1/J4/J6 联动,末端会先向外拐),这里
+        改走直线。启动PBVS 平移过的路点(end_pose 已更新)照常适用。
+
+        路点已经在当前位姿(试跑时臂正停在该点) → 跳过: 规划器对零位移报
+        "几乎一致,无需运动",对回放来说那就是已到位。"""
+        mv = self._mv_cfg()
+        xy_t, z_t = float(mv["place_xy_tol_mm"]), float(mv["place_z_tol_mm"])
+        for i, w in enumerate(wps):
+            ep = w.get("end_pose") or {}
+            if not ep.get("position") or not ep.get("orientation"):
+                raise ValueError(f"{name} 路点{i} 缺 end_pose —— 重新"
+                                 "示教一遍该动作即可补全")
+            tgt = [float(v) for v in ep["position"]]
+            rpy = quat_to_rpy_deg([float(v) for v in ep["orientation"]])
+            if same_pose(self.end_pose(), tgt, rpy):
+                self.say(f"{name}: 点{i + 1} 已在示教位,直线段跳过")
+                continue
+            try:
+                self.move_target(tgt, rpy, f"{name}·直线p{i}",
+                                 tol_xy_mm=xy_t, tol_z_mm=z_t, speed=speed)
+            except RobotError as e:
+                # 位姿差落在规划器的"几乎一致"门限内(比 same_pose 的 1.5mm
+                # 略宽)时它会拒规划: 按放置容差复核,在容差内即算到位
+                if "几乎一致" not in str(e) and "无需运动" not in str(e):
+                    raise
+                now = self.end_pose()["position"]
+                dxy = float(np.hypot(now[0] - tgt[0], now[1] - tgt[1])) * 1000
+                dz = abs(now[2] - tgt[2]) * 1000
+                if dxy > xy_t or dz > z_t:
+                    raise
+                self.say(f"{name}: 点{i + 1} 位姿差在规划门限内,已算到位"
+                         f"(Δxy={dxy:.1f}mm Δz={dz:.1f}mm)")
 
     def move_target(self, pos_m, rpy_deg, name="move", *,
                     tol_xy_mm: float | None = None,
@@ -2032,6 +2177,7 @@ class ArmLoop:
         # (direct=一键直达一段直线;corridor=升越顶→转姿态→水平→降)
         cur_rpy = quat_to_rpy_deg(cur["orientation"])
         tgt_rpy = list(align["rpy_deg"]) if align else cur_rpy   # 对准姿态
+        ret_pos, ret_rpy = list(cur["position"]), cur_rpy   # 返回终点(默认=下探前)
         # 实走的笛卡尔段 [(pos, rpy)]: 吸完由 _pick_retreat 逆序原路退回
         path = []
 
@@ -2067,24 +2213,51 @@ class ArmLoop:
             # 一键直达: 当前位→袋心 aim 单段直线,姿态同步转到示教对准姿态。
             # 规划不出(不可达/跳解护栏拒)时禁止退回分段走廊,也不停线:
             # 挂起等人工确认,确认后跳过这袋吸下一袋(_manual_check_skip)。
-            dist = float(np.linalg.norm(
-                np.array(aim) - np.array(cur["position"])))
-            self.say(f"② 一键直达: 当前位→aim 一段直线 {dist * 1000:.0f}mm"
-                     "(规划不出则挂起等人工确认,不退回分段走廊)")
-            try:
-                go(aim, tgt_rpy, "direct")
-            except RobotError as e:
-                if getattr(e, "plan_failed", False):
-                    self._manual_check_skip(row, aim, str(e))
-                    return None
-                raise            # 运动后验证失败等: 臂已动,按原逻辑停线
+            # 2026-12-11 过渡点(avoid_gate): 先到示教的过渡点,再从过渡点
+            # 一段直线去袋心 —— A1/扫描位到深袋的斜线会擦筐底/下层袋。
+            # 只对"画面靠下那排"生效(上面行直接去袋心);走过渡点的吸完
+            # 只退回过渡点就停(返回终点=过渡点,不再回 A1 末点)。
+            av = (pcfg.get("avoid_pose") or {}) if pcfg.get("avoid_gate") else {}
+            av_ep = av.get("end_pose") or {}
+            use_gate = bool(av_ep.get("position") and av_ep.get("orientation"))
+            if use_gate:
+                use_gate, why = row_is_lower(rows, row)
+                self.say(f"过渡点判定: {why} → "
+                         f"{'走过渡点' if use_gate else '上面行,直接去袋心'}")
+            if use_gate:
+                av_pos = [float(v) for v in av_ep["position"]]
+                av_rpy = quat_to_rpy_deg(av_ep["orientation"])
+                self.say(f"② 过渡点→袋心 两段直线(过渡点 "
+                         f"{av.get('created', '?')} 示教;规划不出则挂起"
+                         "等人工确认)")
+                try:
+                    go(av_pos, av_rpy, "direct_gate")
+                    go(aim, tgt_rpy, "direct")
+                except RobotError as e:
+                    if getattr(e, "plan_failed", False):
+                        self._manual_check_skip(row, aim, str(e))
+                        return None
+                    raise        # 运动后验证失败等: 臂已动,按原逻辑停线
+                ret_pos, ret_rpy = av_pos, av_rpy   # 返回终点 = 过渡点
+            else:
+                dist = float(np.linalg.norm(
+                    np.array(aim) - np.array(cur["position"])))
+                self.say(f"② 一键直达: 当前位→aim 一段直线 {dist * 1000:.0f}mm"
+                         "(规划不出则挂起等人工确认,不退回分段走廊)")
+                try:
+                    go(aim, tgt_rpy, "direct")
+                except RobotError as e:
+                    if getattr(e, "plan_failed", False):
+                        self._manual_check_skip(row, aim, str(e))
+                        return None
+                    raise        # 运动后验证失败等: 臂已动,按原逻辑停线
         else:
             _corridor()
         return {"aim_xy": aim_xy, "aim_z": aim_z, "tgt_rpy": tgt_rpy,
-                # 原路退回用: 来路 + 下探前位姿
+                # 原路退回用: 来路 + 退回终点(走过渡点的=过渡点,否则=下探前位姿)
                 "path": path,
-                "start_pos": [float(v) for v in cur["position"]],
-                "start_rpy": cur_rpy}
+                "start_pos": [float(v) for v in ret_pos],
+                "start_rpy": ret_rpy}
 
     def scan_and_pick(self, from_current: bool = False):
         """物料检测 + 吸取 —— 与『物料检测』页一步到位同款行为:
@@ -2358,14 +2531,17 @@ class ArmLoop:
         acts = self.runner.cfg["arms"][self.arm]["actions"]
         shifted, report, max_fk = {}, [], 0.0
 
-        def _shift_list(name: str, bin: str, wps: list) -> list:
-            """一套路点(某动作某仓)整体 刚体变换(Δ平移[+绕码按ΔR转]) 重解 IK。"""
+        def _shift_list(name: str, bin: str, wps: list, lvl: int = 2) -> list:
+            """一套路点(某动作某仓)整体 刚体变换(Δ平移[+绕码按ΔR转]) 重解 IK。
+            lvl=1(分层放料)= 该仓『第 1 次(低位)』那套路点,提示语里点明。"""
+            who = (name + ("右仓" if bin == "R" else ("左仓" if lvl == 1 else ""))
+                   + ("·第1次低位" if lvl == 1 else ""))
             new = []
             for i, w in enumerate(wps):
                 ep = w.get("end_pose") or {}
                 if not ep.get("position") or not ep.get("orientation"):
                     raise ValueError(
-                        f"{head}: {name}{'右仓' if bin == 'R' else ''}"
+                        f"{head}: {who}"
                         f" 点{i + 1} 缺 end_pose ——"
                         " 重新示教一遍该动作即可补全")
                 p_t = np.asarray(ep["position"], float)
@@ -2412,7 +2588,7 @@ class ArmLoop:
                     if resid_mm > 0.5:
                         dmm = np.round(np.asarray(off, float) * 1000.0, 1)
                         raise ValueError(
-                            f"{head}: {name}{'右仓' if bin == 'R' else ''}"
+                            f"{head}: {who}"
                             f" 点{i + 1} 重解后 FK 复核残差 "
                             f"{resid_mm:.2f}mm(≠Δ {dmm.tolist()}mm"
                             + (f"+转{dtheta:.1f}°" if dR is not None
@@ -2427,7 +2603,7 @@ class ArmLoop:
                         new.append(dict(w))   # 低于运动分辨率: 关节不变
                         continue
                     raise ValueError(
-                        f"{head}: {name}{'右仓' if bin == 'R' else ''}"
+                        f"{head}: {who}"
                         f" 点{i + 1} 平移 "
                         f"{np.round(off * 1000.0, 1).tolist()}mm"
                         + (f"+转{dtheta:.1f}°" if dR is not None
@@ -2445,20 +2621,28 @@ class ArmLoop:
         for name in flow_store.ACTIONS_META[self.arm]:
             # 双仓动作左右两套路线各自平移重解(键=(动作,仓));
             # 右仓尾段为空 → effective 即左仓路线本身,不再重复一份
-            variants: list[tuple[str, list]] = []
+            variants: list[tuple] = []      # (仓, 路点, 高度层号: 2=原点位(高位)/1=低位)
             if acts[name]["waypoints"]:
-                variants.append(("L", acts[name]["waypoints"]))
+                variants.append(("L", acts[name]["waypoints"], 2))
             if (self._bins_on() and name in flow_store.BIN_ACTIONS):
                 rwps = flow_store.effective_waypoints(acts[name], "R")
                 if rwps and rwps is not acts[name]["waypoints"]:
-                    variants.append(("R", rwps))
-            for bin, wps in variants:
-                new = _shift_list(name, bin, wps)
-                shifted[(name, bin)] = new
+                    variants.append(("R", rwps, 2))
+            if (self._bins_on() and name == flow_store.TWO_LEVEL_ACTION):
+                # 分层放料: 勾了的仓『第 1 次(低位)』路点各重解一份(键=(动作,仓,1))
+                for hb in ("L", "R"):
+                    if self._two_level_on(hb):
+                        lw = flow_store.low_waypoints(acts[name], hb)
+                        if lw:
+                            variants.append((hb, lw, 1))
+            for bin, wps, lvl in variants:
+                new = _shift_list(name, bin, wps, lvl)
+                shifted[(name, bin) if lvl != 1 else (name, bin, 1)] = new
                 dj = max(max(abs(a - b) for a, b in zip(n["joints_deg"],
                                                         o["joints_deg"]))
                          for n, o in zip(new, wps))
-                report.append((f"{name}{'[右仓]' if bin == 'R' else ''}", dj))
+                report.append((f"{name}{'[右仓]' if bin == 'R' else ''}"
+                               + ("·第1次低位" if lvl == 1 else ""), dj))
         self._startup_delta = np.asarray(off, float)
         self._shifted_wps = shifted
         if adopt is None:
@@ -3389,6 +3573,11 @@ class ArmLoop:
                     reason="cutter_single_pbvs")
             else:
                 self._gate_or_skip("B3_transfer", "align2", "料仓")
+            # 分层放料(2026-12-10): 同一仓启用了分层的,第 1 次改走『第 1 次(低位)』
+            # 路点(B4_place.bins.low[仓],按仓开关 arms.armright.bins.two_level;
+            #  没开的仓每次都走原点位=高位=原行为)。层号在 play_action 里按本仓本次
+            #  运行已投放次数现算(_drop_level),这里不用传;之后 B4 后的松爪、
+            #  B5 退出、轮次/切仓都不变。
             self.play_action("B4_place", reanchor=True)       # 闸门Δ传导
             self.post_grip("B4_place")
             # B5 附加动作(可选): B4 后·循环末前,空路点=整段跳过(同 B0)。
@@ -3554,6 +3743,7 @@ class SimArmLoop(ArmLoop):
         self.robot = _SimRobot(arm)
         self._plan: _SimPlan | None = None     # 当前 play_action 的占位预算
         self._defaulted: set = set()           # 已提示过"无实拍样本"的键
+        self._pending_level = None             # 本次 play_action 的分层放料层号
 
     # ------------------------------------------------------------ 占位睡眠
     def _sim_sleep(self, seconds: float) -> float:
@@ -3580,25 +3770,33 @@ class SimArmLoop(ArmLoop):
     # ------------------------------------------------------------ 动作回放
     def play_action(self, name: str, reanchor: bool = False,
                     wp_range=None, bin: str | None = None,
-                    j7_fix: float = 0.0):
+                    j7_fix: float = 0.0, level: int | None = None):
         # 真实 play_action 原样执行(空动作/空分段的跳过语义、路点等待、
         # 真空触发、事件记录都在里面);这里只在进门时备好占位预算。
-        # j7_fix(颠倒袋转正)在臂占位里恒为 0: 吸取是占位的,不检测袋朝向
+        # j7_fix(颠倒袋转正)在臂占位里恒为 0: 吸取是占位的,不检测袋朝向。
+        # 层号经 _pending_level 递给 _sim_plan: _sim_plan 的调用保持
+        # (name, wp_range, bin) 三参原形(老回归把它换成不吃第 4 个参数的桩)
+        self._pending_level = level
         self._plan = self._sim_plan(name, wp_range, bin)
         try:
             return super().play_action(name, reanchor=reanchor,
                                        wp_range=wp_range, bin=bin,
-                                       j7_fix=j7_fix)
+                                       j7_fix=j7_fix, level=level)
         finally:
             self._plan = None
+            self._pending_level = None
 
     def _sim_plan(self, name, wp_range, bin) -> _SimPlan | None:
         """占位预算 = 实拍中位耗时 − 路点等待 − 段内真空。后两样在真实
         play_action 里本来就会真睡/走 runner.vacuum,而实拍耗时里已经
-        含了它们 —— 不扣就重复计。动作空/分段空 → None(真实代码自己跳过)。"""
+        含了它们 —— 不扣就重复计。动作空/分段空 → None(真实代码自己跳过)。
+        层号算法与真实 play_action 同一个 _play_level(分层放料的低位那套
+        路点数可能不同,预算按它算;节拍样本仍按仓借原点位那套的)。"""
         act = self.runner.cfg["arms"][self.arm]["actions"][name]
         bin = bin or self._cur_bin(name)
-        wps = self._effective_wps(act, bin)
+        level = self._play_level(name, bin, getattr(self, "_pending_level", None))
+        wps = (flow_store.low_waypoints(act, bin) if level == 1
+               else self._effective_wps(act, bin))
         base, tail = 0, True
         if wp_range is not None:
             a, b = wp_range
@@ -3627,6 +3825,9 @@ class SimArmLoop(ArmLoop):
 
     def _traj_reanchor(self, wps: list, speed: int, name: str, off):
         self._traj(wps, speed, name)        # 闸门不放行修正 → 实际不会带 Δ锚
+
+    def _traj_linear(self, wps: list, speed: int, name: str):
+        self._traj(wps, speed, name)        # 直线回放同样只占位(不读位姿、不规划)
 
     def move_target(self, pos_m, rpy_deg, name="move", **kw):
         raise RuntimeError(f"裁剪机构测试: 出现预算外的笛卡尔运动 {name} "
@@ -3773,7 +3974,10 @@ class FlowRunner:
         self._holds: dict[str, dict] = {}
         self._hold_lock = threading.Lock()
         self._last_start: dict | None = None    # 最近一次启动参数(启动被拦时供一键重启)
-        self.alert_center.register_resumer("flow", self._resume_from_alert)
+        # ⚠ 别在这里往告警中心登记"flow 的恢复入口 = 我": 登记表是全进程一张,
+        #   谁最后构造谁接管。单动作试跑(app.flow_action_play)每次都新建一个一次性的
+        #   FlowRunner —— 12-10 就这样把常驻 _FLOW 的入口顶掉了,横幅「继续」全发给
+        #   那个空对象、回"没有在等人工处理"。入口由 app.py 在建好常驻 _FLOW 后登记一次。
         self.pick_deferred: list[dict] = []   # 本次运行已跳过的袋(按位置记)
 
     def raise_alert(self, *, level: str = "alarm", code: str = "alert",

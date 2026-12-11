@@ -529,6 +529,45 @@ def same_pose(now, pos, rpy, tol_m=0.0015, rpy_tol_deg=1.0) -> bool:
 
 LIFT_MAX_MM = 150.0        # 吸完上抬距离上限(配置钳位与使用处都按它截)
 
+ROW_GAP_MM = 40.0          # 前后两排在基座 x 上至少差这么多才算"两排"
+
+
+def row_is_lower(rows, bag):
+    """bag 是否在"画面靠下那排"(过渡点只对下面那行生效,2026-12-11 用户口径)。
+
+    行 = 前后两排(基座系 x 不同),每排的袋在横向 z 上交错,位号是一波上排
+    一波下排 —— **位号奇偶会随装箱位置翻转,不能用来判行**。这里用本次扫描
+    的数据自校准: 按 x 的最大间隙把袋分成两排,比较两排检测质心的画面
+    py 均值,py 大(画面越往下)的那排就是下面行。扫描位重录也不用改符号。
+
+    返回 (是否下面行, 说明)。只有一排袋/质心缺失时无法比较 → 按"是"处理
+    (保守: 多走一次过渡点比擦筐底好),说明里注明。"""
+    pts = []
+    for r in rows:
+        c = r.get("centroid")
+        p = r.get("p_base")
+        if not p or not c:
+            continue
+        pts.append((float(p[0]) * 1000.0, float(c[1])))
+    if len(pts) < 2:
+        return True, "只有一排袋(无法分行,保守按下面行)"
+    pts.sort()
+    gap_i = max(range(len(pts) - 1), key=lambda i: pts[i + 1][0] - pts[i][0])
+    gap = pts[gap_i + 1][0] - pts[gap_i][0]
+    if gap < ROW_GAP_MM:
+        return True, f"x 间隙只有 {gap:.0f}mm,分不出两排(保守按下面行)"
+    lo, hi = pts[:gap_i + 1], pts[gap_i + 1:]
+    py_lo = sum(c for _x, c in lo) / len(lo)     # x 小的一排
+    py_hi = sum(c for _x, c in hi) / len(hi)     # x 大的一排
+    split = (pts[gap_i][0] + pts[gap_i + 1][0]) / 2.0
+    lower_is_hi_x = py_hi > py_lo
+    bx = float(bag["p_base"][0]) * 1000.0
+    in_hi = bx > split
+    note = (f"两排: x<{split:.0f}mm 那排画面 py≈{py_lo:.0f},"
+            f"x>{split:.0f}mm 那排画面 py≈{py_hi:.0f}"
+            f" → 下面行={'x 大' if lower_is_hi_x else 'x 小'}侧")
+    return in_hi == lower_is_hi_x, note
+
 
 def lift_target(now, lift_mm):
     """吸完上抬的目标位姿: 从**当前位**沿吸嘴轴反方向(工具 Z−,即下压的
@@ -1005,21 +1044,55 @@ class PickJob:
             self._run_seg("descend", [aim_xy[0], aim_xy[1], aim_z],
                           tgt_rpy, 80)
 
+        ret_end = None           # 走过渡点时 = 过渡点位姿(返回终点)
         if cfg.get("motion_mode") == "direct":
             # 一段直达: 扫描位→袋心 aim 单段直线,姿态同步转到示教对准姿态。
             # 2026-12-04: 规划不可达时禁止退回分段走廊(整箱布局下走廊横掠
             # 有碰撞风险),发出人工干预信号并原地停。
-            dist = math.hypot(math.hypot(aim_xy[0] - cur["position"][0],
-                                         aim_xy[1] - cur["position"][1]),
-                              aim_z - cur["position"][2])
-            self._say(f"direct: 当前位→aim 一段直线 {dist * 1000:.0f}mm"
-                      "(不可达则停并告警,不退回分段走廊)")
-            try:
-                self._run_seg("direct", aim, tgt_rpy, 80)
-            except _PlanFail as e:
-                sig = self._emit_intervention(row, aim, str(e))
-                raise PickUnreachableError(
-                    row, aim=aim, reason=str(e), signal=sig) from e
+            # 2026-12-11 过渡点(avoid_gate): 先到示教的过渡点,再从过渡点
+            # 一段直线去袋心 —— A1/扫描位到深袋的斜线会擦筐底/下层袋。
+            # 只对"画面靠下那排"生效(上面行直接去袋心,不绕);走过渡点的
+            # 吸完只退回过渡点就停,不再回吸取位(用户 2026-12-11 要求)。
+            av = (self.cfg.get("avoid_pose") or {}) if self.cfg.get("avoid_gate") else {}
+            av_ep = av.get("end_pose") or {}
+            use_gate = bool(av_ep.get("position") and av_ep.get("orientation"))
+            if use_gate:
+                use_gate, why = row_is_lower(rows, row)
+                self._say(f"过渡点判定: {why} → "
+                          f"{'走过渡点' if use_gate else '上面行,直接去袋心'}")
+            if use_gate:
+                av_pos = [float(v) for v in av_ep["position"]]
+                av_rpy = quat_to_rpy_deg(av_ep["orientation"])
+                d_av = math.hypot(av_pos[0] - cur["position"][0],
+                                  av_pos[1] - cur["position"][1])
+                self._say(f"direct: 当前位→过渡点→aim 两段直线"
+                          f"(过渡点 {av.get('created', '?')} 示教,"
+                          f"当前位→过渡点 {d_av * 1000:.0f}mm)")
+                try:
+                    self._run_seg("direct", av_pos, av_rpy, 70)   # 记来路由 _run_seg 做
+                    dist = math.hypot(math.hypot(aim_xy[0] - av_pos[0],
+                                                 aim_xy[1] - av_pos[1]),
+                                      aim_z - av_pos[2])
+                    self._say(f"direct: 过渡点→aim {dist * 1000:.0f}mm")
+                    self._run_seg("direct", aim, tgt_rpy, 80)
+                except _PlanFail as e:
+                    sig = self._emit_intervention(row, aim, str(e))
+                    raise PickUnreachableError(
+                        row, aim=aim, reason=str(e), signal=sig) from e
+                # 走过渡点的: 返回终点 = 过渡点(不再回吸取位)
+                ret_end = (av_pos, av_rpy)
+            else:
+                dist = math.hypot(math.hypot(aim_xy[0] - cur["position"][0],
+                                             aim_xy[1] - cur["position"][1]),
+                                  aim_z - cur["position"][2])
+                self._say(f"direct: 当前位→aim 一段直线 {dist * 1000:.0f}mm"
+                          "(不可达则停并告警,不退回分段走廊)")
+                try:
+                    self._run_seg("direct", aim, tgt_rpy, 80)
+                except _PlanFail as e:
+                    sig = self._emit_intervention(row, aim, str(e))
+                    raise PickUnreachableError(
+                        row, aim=aim, reason=str(e), signal=sig) from e
         else:
             _corridor()
 
@@ -1077,8 +1150,13 @@ class PickJob:
             self._say("干跑: 跳过安全返回(未实走,无来路)")
         elif cfg.get("return_mode") == "safe":
             self._set_phase("return", 94)
-            self._return_safe(cur["position"], cur_rpy)   # cur/cur_rpy = 下探前位姿
-            self._settle_to_scan(cur["position"], cur_rpy)
+            if ret_end is not None:
+                # 走过渡点的: 退回过渡点就停,不再回吸取位(用户 2026-12-11)
+                self._say("原路退回终点 = 过渡点(不再回吸取位)")
+                self._return_safe(ret_end[0], ret_end[1])
+            else:
+                self._return_safe(cur["position"], cur_rpy)   # 下探前位姿
+                self._settle_to_scan(cur["position"], cur_rpy)
             returned = True
 
         # ---- ⑨ 完成 ----

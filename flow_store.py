@@ -78,6 +78,14 @@ ACTIONS_META = {
 # bins.tail=右仓尾段。B3 在点3(料仓上方)分支,B4/B5 整段分仓。
 BIN_ACTIONS = ("B3_transfer", "B4_place", "B5_extra")
 
+# B4 分层放料(2026-12-10): 料仓里第 2 摞要放在第 1 摞上方 —— 同一个仓的 B4
+# 下降放料分两层: **原点位 = 高位**(左仓=waypoints,右仓=bins.tail;第 2 次起
+# 走它,也是不启用时的默认行为),**bins.low[仓] = 第 1 次(低位)**(启用后该仓
+# 第 1 次投放走它,第 3 次起沿用高位)。启用开关按仓:
+# arms.armright.bins.two_level = {"L": bool, "R": bool}(默认都关)。
+# 仅右臂 B4_place 支持;双仓投放(bins.enabled)没启用时不生效。
+TWO_LEVEL_ACTION = "B4_place"
+
 ARM_KEYS = ("armleft", "armright")
 
 # 动作间夹爪整形插槽: 键=动作名(该动作完成后执行)/"start"(循环首步前)。
@@ -162,10 +170,14 @@ DEFAULTS: dict = {
             # 如此往复。K=2 + 轮次填 4 即"前两轮放左仓,后两轮放右仓"。
             # only(11-21): "auto"=按 K 交替 / "L"|"R"=锁定只跑该仓
             # (示教/验证单仓用,忽略 K)。
+            # two_level(12-10): B4 分层放料,按仓启用 —— 该仓第 1 次投放走
+            # B4_place.bins.low[仓] 的低位点,第 2 次起走高位的原点位(=不启用
+            # 时的默认行为)。老方案文件不带此键=关。
             "bins": {
                 "enabled": False,
                 "rounds_per": 2,    # 每仓连续投放轮数
                 "only": "auto",     # auto / L / R
+                "two_level": {"L": False, "R": False},
             },
         },
     },
@@ -290,16 +302,25 @@ def _fill_actions(cfg: dict) -> dict:
             b.setdefault("enabled", False)
             b.setdefault("rounds_per", 2)
             b.setdefault("only", "auto")
+            b.setdefault("two_level", {"L": False, "R": False})
         for name, meta in acts.items():
             a = actions.setdefault(name, {})
             a.setdefault("title", meta["title"])
             a.setdefault("waypoints", [])        # [{joints_deg, end_pose, created}]
             a.setdefault("speed", None)          # None=用全局 move.speed
             a.setdefault("vacuum", None)         # {"mode":"on|off","at":"start|end"}
+            a.setdefault("linear", False)       # 直线到达(12-10): 各路点走笛卡尔直线
             if arm == "armright" and name in BIN_ACTIONS:
                 b = a.setdefault("bins", {})
                 b.setdefault("split", int(meta.get("bin_split", 0) or 0))
                 b.setdefault("tail", [])
+                if name == TWO_LEVEL_ACTION:
+                    b.setdefault("low", {"L": [], "R": []})    # 第 1 次(低位)路点
+                    # 12-10 上午那版把这套点存在 bins.high(当时的语义=第 2 次高位),
+                    # 当天按用户要求对调成"原点位=高位、新加的=第 1 次低位"。旧键
+                    # 是空的就清掉(下次保存自然消失);万一有内容则原样留着不动
+                    if "high" in b and not any((b["high"] or {}).values()):
+                        b.pop("high", None)
     return cfg
 
 
@@ -321,10 +342,24 @@ def effective_waypoints(act: dict, bin: str = "L") -> list:
     return list(act["waypoints"][:split]) + list(tail)
 
 
-def _teach_wps(a: dict, action: str, bin: str) -> list:
-    """示教端点选路点列表: L=waypoints / R=右仓尾段 bins.tail。"""
+def low_waypoints(act: dict, bin: str) -> list:
+    """B4 分层放料: 该仓『第 1 次(低位)』路点(bins.low[仓]);没配=空表。
+    (高位那一套就是原点位 —— effective_waypoints,不另存。)"""
+    return list(((((act.get("bins") or {}).get("low") or {}).get(bin))
+                 or []))
+
+
+def _teach_wps(a: dict, action: str, bin: str, low: bool = False) -> list:
+    """示教端点选路点列表: L=waypoints / R=右仓尾段 bins.tail;
+    low=True(仅 B4_place)=该仓『第 1 次(低位)』 bins.low[bin]。"""
     if bin not in ("L", "R"):
         raise ValueError('bin 只能是 "L"(左仓)/"R"(右仓)')
+    if low:
+        if action != TWO_LEVEL_ACTION:
+            raise ValueError(f"{action} 不支持分层放料(仅 {TWO_LEVEL_ACTION})")
+        b = a.setdefault("bins", {})
+        lo = b.setdefault("low", {"L": [], "R": []})
+        return lo.setdefault(bin, [])
     if bin == "R":
         if action not in BIN_ACTIONS:
             raise ValueError(f"{action} 不支持右仓尾段(仅 "
@@ -684,6 +719,20 @@ def update_config(patch: dict) -> dict:
                 if v not in ("auto", "L", "R"):
                     raise ValueError('bins.only 只能是 "auto"/"L"/"R"')
                 cur["only"] = v
+            if "two_level" in b:
+                # B4 分层放料(2026-12-10): 按仓的启用开关,只收真布尔
+                # ("false"/0 经 bool() 会变 True,必须拒掉);只带一个仓的键时
+                # 另一仓保持原值
+                tl = b["two_level"]
+                if not isinstance(tl, dict):
+                    raise ValueError("bins.two_level 需为 {L: true/false, R: true/false}")
+                cur_tl = cur.setdefault(
+                    "two_level", {"L": False, "R": False})
+                for bk in ("L", "R"):
+                    if bk in tl:
+                        if not isinstance(tl[bk], bool):
+                            raise ValueError(f"bins.two_level.{bk} 只能是 true/false")
+                        cur_tl[bk] = tl[bk]
         if "post_grippers" in p:
             pg_in = p["post_grippers"] or {}
             pg = slot.setdefault("post_grippers", {})
@@ -740,11 +789,13 @@ def handeye_info(arm: str) -> dict:
 
 
 # ---------------------------------------------------------------- 动作
+# 各示教端点的 low(分层放料,2026-12-10): False=原点位(缺省,原行为;=高位)/
+# True=B4_place 该仓『第 1 次(低位)』;别的动作/别的臂传 True 由 _teach_wps 拒绝。
 def record_waypoint(arm: str, action: str, joints_deg: list,
-                    end_pose: dict, bin: str = "L") -> dict:
+                    end_pose: dict, bin: str = "L", low: bool = False) -> dict:
     cfg = load_config()
     a = _action(cfg, arm, action)
-    wps = _teach_wps(a, action, bin)
+    wps = _teach_wps(a, action, bin, low)
     wp = {"joints_deg": [round(float(v), 3) for v in joints_deg],
           "end_pose": end_pose,
           "created": time.strftime("%Y-%m-%d %H:%M:%S")}
@@ -753,14 +804,15 @@ def record_waypoint(arm: str, action: str, joints_deg: list,
     return wp
 
 
-def delete_waypoint(arm: str, action: str, index: int, bin: str = "L") -> None:
+def delete_waypoint(arm: str, action: str, index: int, bin: str = "L",
+                    low: bool = False) -> None:
     cfg = load_config()
     a = _action(cfg, arm, action)
-    wps = _teach_wps(a, action, bin)
+    wps = _teach_wps(a, action, bin, low)
     if not (0 <= index < len(wps)):
         raise ValueError(f"路点序号 {index} 越界(共 {len(wps)} 个)")
     wps.pop(index)
-    if bin == "L" and a.get("bins"):
+    if bin == "L" and not low and a.get("bins"):
         # 左仓段删点要维护共享前缀: 删的是共享段点 → split 跟着缩 1
         split = int(a["bins"].get("split", 0) or 0)
         if index < split:
@@ -769,11 +821,12 @@ def delete_waypoint(arm: str, action: str, index: int, bin: str = "L") -> None:
 
 
 def overwrite_waypoint(arm: str, action: str, index: int, joints_deg: list,
-                       end_pose: dict, bin: str = "L") -> dict:
+                       end_pose: dict, bin: str = "L", low: bool = False) -> dict:
     """用当前位姿覆盖第 index 个路点(其余路点与顺序不动)。
-    created 保留原示教时间,另记 updated。bin=R 覆盖右仓尾段点。"""
+    created 保留原示教时间,另记 updated。bin=R 覆盖右仓尾段点;
+    low=True 覆盖 B4 该仓『第 1 次(低位)』点。"""
     cfg = load_config()
-    wps = _teach_wps(_action(cfg, arm, action), action, bin)
+    wps = _teach_wps(_action(cfg, arm, action), action, bin, low)
     if not (0 <= index < len(wps)):
         raise ValueError(f"路点序号 {index} 越界(共 {len(wps)} 个)")
     wp = {"joints_deg": [round(float(v), 3) for v in joints_deg],
@@ -786,14 +839,14 @@ def overwrite_waypoint(arm: str, action: str, index: int, joints_deg: list,
 
 
 def mark_center(arm: str, action: str, index: int, center: bool,
-                bin: str = "L") -> dict:
+                bin: str = "L", low: bool = False) -> dict:
     """设置/取消路点的"中点"标记(双臂中心互斥的路点级细化)。
 
     center=True: 该点在中心区(中间件上方重叠体积)内 —— 回放时走向它
     之前抢中心锁,走到其后第一个非标记点(退出段走完)才交锁。
     取消=移除键,保持旧配置文件干净(缺键=非中点)。"""
     cfg = load_config()
-    wps = _teach_wps(_action(cfg, arm, action), action, bin)
+    wps = _teach_wps(_action(cfg, arm, action), action, bin, low)
     if not (0 <= index < len(wps)):
         raise ValueError(f"路点序号 {index} 越界(共 {len(wps)} 个)")
     if center:
@@ -805,13 +858,13 @@ def mark_center(arm: str, action: str, index: int, center: bool,
 
 
 def set_waypoint_wait(arm: str, action: str, index: int, seconds: float,
-                      bin: str = "L") -> dict:
+                      bin: str = "L", low: bool = False) -> dict:
     """设置/取消路点的"到点等待"(回放到该点后停留 N 秒再走剩余段)。
 
     用途: 吸/放前稳一稳、等真空建立、等抖动衰减等。
     seconds<=0: 取消(移除键,保持旧配置文件干净,缺键=不等)。"""
     cfg = load_config()
-    wps = _teach_wps(_action(cfg, arm, action), action, bin)
+    wps = _teach_wps(_action(cfg, arm, action), action, bin, low)
     if not (0 <= index < len(wps)):
         raise ValueError(f"路点序号 {index} 越界(共 {len(wps)} 个)")
     if seconds > 0:
@@ -825,20 +878,20 @@ def set_waypoint_wait(arm: str, action: str, index: int, seconds: float,
 
 
 def move_waypoint(arm: str, action: str, index: int, offset: int,
-                  bin: str = "L") -> None:
+                  bin: str = "L", low: bool = False) -> None:
     """与相邻路点交换位置(offset=-1 前移 / +1 后移)。"""
     if offset not in (-1, 1):
         raise ValueError("offset 只能是 -1/+1")
     cfg = load_config()
     a = _action(cfg, arm, action)
-    wps = _teach_wps(a, action, bin)
+    wps = _teach_wps(a, action, bin, low)
     if not (0 <= index < len(wps)):
         raise ValueError(f"路点序号 {index} 越界(共 {len(wps)} 个)")
     j = index + offset
     if not (0 <= j < len(wps)):
         raise ValueError(f"点 {index + 1} 已在序列{'头' if offset < 0 else '尾'},"
                          f"无法再{'前移' if offset < 0 else '后移'}")
-    if bin == "L" and a.get("bins"):
+    if bin == "L" and not low and a.get("bins"):
         # 左仓段不允许把点移过共享前缀边界(共享段/左仓尾段各归各)
         split = int(a["bins"].get("split", 0) or 0)
         if min(index, j) < split <= max(index, j):
@@ -848,12 +901,13 @@ def move_waypoint(arm: str, action: str, index: int, offset: int,
     save_config(cfg)
 
 
-def clear_action(arm: str, action: str, bin: str = "L") -> None:
-    """清空动作路点。bin=R 只清右仓尾段;L 清 waypoints(右仓尾段保留)。"""
+def clear_action(arm: str, action: str, bin: str = "L", low: bool = False) -> None:
+    """清空动作路点。bin=R 只清右仓尾段;L 清 waypoints(右仓尾段保留);
+    low=True(B4_place)只清该仓『第 1 次(低位)』点(原点位=高位不动)。"""
     cfg = load_config()
     a = _action(cfg, arm, action)
-    _teach_wps(a, action, bin)[:] = []
-    if bin == "L" and a.get("bins"):
+    _teach_wps(a, action, bin, low)[:] = []
+    if bin == "L" and not low and a.get("bins"):
         a["bins"]["split"] = 0   # waypoints 空=无共享段
     save_config(cfg)
 
@@ -901,6 +955,16 @@ def set_action_vacuum(arm: str, action: str, event: str | None,
         a["vacuum"] = {"event": event, "at": at}
     save_config(cfg)
     return a
+
+
+def set_action_linear(arm: str, action: str, linear: bool) -> bool:
+    """动作『直线到达』开关(2026-12-10): True=各路点按示教位姿走笛卡尔直线
+    (不走关节插值;与吸取下探同一种走法);按方案独立保存,老方案不带此键=关。"""
+    cfg = load_config()
+    a = _action(cfg, arm, action)
+    a["linear"] = bool(linear)
+    save_config(cfg)
+    return a["linear"]
 
 
 def readiness(cfg: dict | None = None, only: str | None = None) -> dict:
@@ -1016,6 +1080,32 @@ def readiness(cfg: dict | None = None, only: str | None = None) -> dict:
                         "右仓轮将走左仓同一路线(两仓共用点位)")
                 warnings.append(f"右臂 {name} 右仓路点未示教:{hint}"
                                 " —— 在示教区『➡右仓』列补录")
+    # —— B4 分层放料(2026-12-10): 勾了的仓要有『第 1 次(低位)』路点 ——
+    tl = rb.get("two_level") or {}
+    if want_r:
+        lock = str(rb.get("only", "auto") or "auto")
+        for bk, bname in (("L", "⬅左仓"), ("R", "➡右仓")):
+            if not tl.get(bk):
+                continue
+            if not rb.get("enabled"):
+                warnings.append(f"B4 分层放料({bname})已勾选,但双仓投放未启用"
+                                " —— 不生效(每次都走原点位)")
+            elif lock not in ("auto", bk):
+                warnings.append(f"B4 分层放料({bname})已勾选,但仓选择锁定"
+                                f"只跑{'➡右仓' if bk == 'L' else '⬅左仓'}"
+                                " —— 本次运行不走该仓,不生效")
+            elif not low_waypoints(ra["actions"]["B4_place"], bk):
+                # 拦住: 不拦的话第 1 次投放无处可走(运行到那一步才停,料在爪里)
+                missing.append(
+                    f"B4 分层放料({bname})已启用,但『第 1 次(低位)』路点未示教"
+                    f" —— 在示教区 B4 的『⬇{bname[1:]}·第 1 次』列补录,"
+                    "或取消该仓的分层放料")
+            else:
+                warnings.append(
+                    f"B4 分层放料已启用({bname}): 本次运行该仓第 1 次投放走"
+                    "『第 1 次(低位)』点,第 2 次起走高位的原点位(第 3 次起"
+                    "同);每次启动重新从第 1 次算 —— 启动前确认仓内是空的,"
+                    "或先把仓里的料清掉")
     # —— 路点级"中点"标记的完整性提示(有标记才查) ——
     for arm, name, want in (("armleft", "A2_place", want_l),
                             ("armright", "B2_pick", want_r)):
@@ -1060,6 +1150,15 @@ def readiness(cfg: dict | None = None, only: str | None = None) -> dict:
                             "到中间点,左臂仍按『升降在中间点』的示教高度到 "
                             "A2 放料 —— 启动前确认升降台实际高度与示教时"
                             "一致,否则吸嘴/托盘会相撞")
+    # —— 直线到达(actions.<动作>.linear,2026-12-10): 把开着的动作列出来 ——
+    lin = [f"{arm} {name}"
+           for arm, slot in (cfg.get("arms") or {}).items()
+           for name, a in (slot.get("actions") or {}).items()
+           if a.get("linear")]
+    if lin:
+        warnings.append("直线到达已开: " + "、".join(lin)
+                        + "(各路点按示教位姿走笛卡尔直线,不走关节插值;"
+                        "规划/到位失败会停线,可取消该动作的『直线』开关)")
     if gate_on and cfg["gate"].get("mode") == "startup" \
             and cfg["gate"].get("rot_propagate") is False:
         warnings.append("启动定标不传播码旋转(『定标连带码旋转』未勾选): 只按"
@@ -1240,10 +1339,14 @@ def _has_pyzbar() -> bool:
 
 def action_hash(cfg: dict, arm: str, action: str) -> str:
     """动作路点内容的短 hash —— 对准参考绑定它,改动作可提示复验。
-    双仓动作把右仓尾段一并纳入(任一仓重示教都算改动)。"""
+    双仓动作把右仓尾段一并纳入(任一仓重示教都算改动);B4 的『第 2 次
+    (低位)』路点(bins.low)同理。"""
     import hashlib
     a = cfg["arms"][arm]["actions"][action]
-    blob = json.dumps([a["waypoints"], (a.get("bins") or {}).get("tail")],
+    b = a.get("bins") or {}
+    # 低位路点有示教才纳入: 没用时 blob 与旧版逐字节相同(hash 不变)
+    low = [v for v in (b.get("low") or {}).values() if v]
+    blob = json.dumps([a["waypoints"], b.get("tail")] + low,
                       sort_keys=True).encode()
     return hashlib.sha1(blob).hexdigest()[:8]
 

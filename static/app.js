@@ -49,6 +49,8 @@ const API = {
   pkTeachScan:   () => post('/api/pick/teach/scan_pose', {}),
   pkTeachHover:  () => post('/api/pick/teach/hover_pose', {}),
   pkHoverClear:  () => post('/api/pick/teach/hover_pose?clear=1', {}),
+  pkTeachAvoid:  () => post('/api/pick/teach/avoid_pose', {}),
+  pkAvoidClear:  () => post('/api/pick/teach/avoid_pose?clear=1', {}),
   pkTeachAlign:  (b) => post('/api/pick/teach/align', b),
   pkScan:        (b) => post('/api/pick/scan', b),
   pkStart:       (b) => post('/api/pick/start', b),
@@ -77,17 +79,21 @@ const API = {
   flFlowSwitch:  (name) => post('/api/flow/flows/active', { name }),
   flFlowCreate:  (name, copyFrom) => post('/api/flow/flows/create', { name, copy_from: copyFrom }),
   flFlowDel:     (name) => post('/api/flow/flows/delete', { name }),
-  flWpAdd:       (arm, action, bin) => post('/api/flow/teach/waypoint', { arm, action, bin: bin || 'L' }),
-  flWpDelLast:   (arm, action, n, bin) => post('/api/flow/teach/waypoint/delete', { arm, action, index: n, bin: bin || 'L' }),
-  flWpOverwrite: (arm, action, index, bin) => post('/api/flow/teach/waypoint/overwrite', { arm, action, index, bin: bin || 'L' }),
+  // 示教/试跑的 low(2026-12-10 B4 分层放料): false=原点位(高位,缺省)/
+  //   true=该仓『第 1 次(低位)』(仅右臂 B4_place;旧后端会忽略此字段)
+  flWpAdd:       (arm, action, bin, low) => post('/api/flow/teach/waypoint', { arm, action, bin: bin || 'L', low: !!low }),
+  flWpDelLast:   (arm, action, n, bin, low) => post('/api/flow/teach/waypoint/delete', { arm, action, index: n, bin: bin || 'L', low: !!low }),
+  flWpOverwrite: (arm, action, index, bin, low) => post('/api/flow/teach/waypoint/overwrite', { arm, action, index, bin: bin || 'L', low: !!low }),
   flTitle:       (arm, action, title) => post('/api/flow/action/title', { arm, action, title }),
-  flWpMove:      (arm, action, index, offset, bin) => post('/api/flow/teach/waypoint/move', { arm, action, index, offset, bin: bin || 'L' }),
-  flCenterMark:  (arm, action, index, center, bin) => post('/api/flow/teach/center_mark', { arm, action, index, center, bin: bin || 'L' }),
-  flWpWait:      (arm, action, index, seconds, bin) => post('/api/flow/teach/waypoint/wait', { arm, action, index, seconds, bin: bin || 'L' }),
-  flWpClear:     (arm, action, bin) => post('/api/flow/teach/clear', { arm, action, bin: bin || 'L' }),
+  // 动作『直线到达』开关(2026-12-10): true=各路点按示教位姿走笛卡尔直线(与吸取下探同一种走法)
+  flLinear:      (arm, action, linear) => post('/api/flow/action/linear', { arm, action, linear }),
+  flWpMove:      (arm, action, index, offset, bin, low) => post('/api/flow/teach/waypoint/move', { arm, action, index, offset, bin: bin || 'L', low: !!low }),
+  flCenterMark:  (arm, action, index, center, bin, low) => post('/api/flow/teach/center_mark', { arm, action, index, center, bin: bin || 'L', low: !!low }),
+  flWpWait:      (arm, action, index, seconds, bin, low) => post('/api/flow/teach/waypoint/wait', { arm, action, index, seconds, bin: bin || 'L', low: !!low }),
+  flWpClear:     (arm, action, bin, low) => post('/api/flow/teach/clear', { arm, action, bin: bin || 'L', low: !!low }),
   flBinSplit:    (arm, action, split) => post('/api/flow/teach/bin_split', { arm, action, split }),
   flVac:         (b) => post('/api/flow/action/vacuum', b),
-  flPlay:        (arm, action, bin) => post('/api/flow/action/play', { arm, action, bin: bin || 'L' }),
+  flPlay:        (arm, action, bin, low) => post('/api/flow/action/play', { arm, action, bin: bin || 'L', low: !!low }),
   flPlayStop:    () => post('/api/flow/action/play/stop', {}),
   flPlayStatus:  () => fetch('/api/flow/action/play/status').then(r => r.json()),
   flRefRecord:   (arm, which) => post('/api/flow/teach/align_ref', { arm, which }),
@@ -1205,6 +1211,7 @@ async function pkRefreshCfg() {
     document.getElementById('pkMotion').value = c.motion_mode || 'corridor';
     document.getElementById('pkReturn').value = c.return_mode || 'safe';
     document.getElementById('pkPrecheck').checked = c.precheck_after_scan !== false;
+    document.getElementById('pkAvoidGate').checked = !!c.avoid_gate;
     document.getElementById('pkPerLayer').value = c.bags_per_layer ?? 12;
     document.getElementById('pkLayerMm').value = c.layer_mm ?? 25;
     document.getElementById('pkPress').value = c.press_mm ?? 0;
@@ -1220,6 +1227,7 @@ async function pkRefreshCfg() {
     const he = r.handeye || {};
     pkBadge('pkHandeyeBadge', !!he.ok, he.ok ? `手眼:${he.time || ''}` : '手眼:缺文件');
     pkHoverShow(c.hover_pose || null);
+    pkAvoidShow(c.avoid_pose || null, !!c.avoid_gate);
     if (r.role_warning) {
       document.getElementById('pkScanInfo').textContent = '⚠ ' + r.role_warning;
     }
@@ -1233,6 +1241,7 @@ document.getElementById('pkSaveCfg').addEventListener('click', async () => {
     motion_mode: document.getElementById('pkMotion').value,
     return_mode: document.getElementById('pkReturn').value,
     precheck_after_scan: document.getElementById('pkPrecheck').checked,
+    avoid_gate: document.getElementById('pkAvoidGate').checked,
     bags_per_layer: +document.getElementById('pkPerLayer').value,
     layer_mm: +document.getElementById('pkLayerMm').value,
     press_mm: +document.getElementById('pkPress').value,
@@ -1307,6 +1316,33 @@ document.getElementById('pkHoverClear').addEventListener('click', async () => {
     pkHoverShow(null);
   } catch (e) { toast('清除失败: ' + e.message, 'error'); }
 });
+
+document.getElementById('pkTeachAvoid').addEventListener('click', async () => {
+  if (!confirm('把当前臂位姿存为吸取过渡点?(不动臂。勾选『过渡点』后: 识别完先到这里再去袋心)')) return;
+  try {
+    const r = await API.pkTeachAvoid();
+    toast('过渡点已存: ' + r.avoid_pose.created, 'success');
+    pkRefreshCfg();
+  } catch (e) { toast('存过渡点失败: ' + e.message, 'error'); }
+});
+
+document.getElementById('pkAvoidClear').addEventListener('click', async () => {
+  if (!confirm('清除过渡点?(吸取回到识别完直接去袋心)')) return;
+  try {
+    await API.pkAvoidClear();
+    toast('过渡点已清除', 'success');
+    pkRefreshCfg();
+  } catch (e) { toast('清除失败: ' + e.message, 'error'); }
+});
+
+function pkAvoidShow(ap, on) {
+  const el = document.getElementById('pkAvoidInfo');
+  if (!el) return;
+  if (!ap) { el.textContent = '未设过渡点'; return; }
+  el.textContent = `✓ 过渡点 ${ap.created} 示教;` +
+    (on ? '已开启: 只对画面靠下那排生效(过渡点→袋心,吸完退回过渡点就停;上面那排照常直接吸、回吸取位)'
+        : '未勾选『过渡点』,暂不生效');
+}
 
 function pkHoverShow(hp) {
   const el = document.getElementById('pkHoverInfo');
@@ -1595,13 +1631,32 @@ document.getElementById('ivAck').addEventListener('click', async () => {
   } catch (e) { toast('清除失败: ' + e.message, 'error'); }
 });
 
+// 流水线挂起的放行: 先走告警中心(/api/alerts/resume)。它若回"流水线当前没有在等人工处理"
+// 或"没有登记恢复入口"—— 横幅明明显示着在暂停,说明放行没送到真正挂着的流水线上
+// (12-10 事故: 单动作试跑新建的一次性 FlowRunner 把常驻流水线的恢复入口顶掉了;
+// 后端同日已修)—— 就改走直连流水线的旧接口: 那条不经登记表,一定落到常驻的流水线上。
+// 服务没重启到新版之前,靠这一层「继续」也能用。
+async function alResumeFlow(h) {
+  let viaCenter = true, r;
+  try { r = await API.alResume(h ? { signal_id: h.signal_id } : {}); }
+  catch (e) {
+    if (!e || e.status !== 404) throw e;           // 服务还是旧版 → 回退旧接口;别的错照抛
+    viaCenter = false;
+    r = await API.flManualResume(ivShownId ? { signal_id: ivShownId } : {});
+  }
+  if (viaCenter && !r.resumed && h && h.owner === 'flow'
+      && /没有在等人工处理|没有登记恢复入口/.test(r.note || '')) {
+    r = await API.flManualResume({ signal_id: h.signal_id });   // 直连常驻流水线
+  }
+  return r;
+}
+
 document.getElementById('ivResume').addEventListener('click', async () => {
   // 放行后臂/机构可能重新动: 先把"放行前要做什么"摆出来,确认手已离开
   const h = ivHold;
   if (h && !confirm(`${h.title ? h.title + '\n' : ''}继续?\n${h.fix || ''}\n请确认手已离开工作区、机构行程内没有异物。`)) return;
   try {
-    const r = await alPost(() => API.alResume(h ? { signal_id: h.signal_id } : {}),
-                           () => API.flManualResume(ivShownId ? { signal_id: ivShownId } : {}));
+    const r = await alResumeFlow(h);
     // 「继续(重新扫描)」→ 重新扫描;「重新启动流水线」原样
     const what = ((h && h.label) || '').replace(/^▶\s*/, '').replace(/^继续\((.*)\)$/, '$1');
     toast(r.resumed ? ('已继续: ' + (what || '已放行')) : (r.note || '未放行'),
@@ -2860,30 +2915,32 @@ function flMarker(typeId, idId, dataId) {
 
 // ---- 双仓示教(右臂 B3/B4/B5): 共享段 + ⬅左仓/➡右仓 两列 ----
 // 单个路点行: label=显示编号 / [lo,hi)=本段内允许移动的索引区间(hi=null 到末尾)
-function flWpLine(arm, name, w, label, i, bin, lo, hi) {
+function flWpLine(arm, name, w, label, i, bin, lo, hi, low) {
+  const isLow = !!low;   // 分层放料: true=『第 1 次(低位)』列 / false=原点位(高位)
   const p = (w.end_pose && w.end_pose.position) || [0, 0, 0];
   const line = document.createElement('div');
   line.className = 'row';
   line.style.cssText = 'align-items:center;gap:4px;flex-wrap:wrap;';
   line.innerHTML =
     `<span class="muted" style="min-width:36px;">点${label}</span>` +
-    `<span class="badge ${w.center ? 'on' : 'off'}" data-op="wpc" data-arm="${arm}" data-act="${name}" data-index="${i}" data-bin="${bin}"` +
+    `<span class="badge ${w.center ? 'on' : 'off'}" data-op="wpc" data-arm="${arm}" data-act="${name}" data-index="${i}" data-bin="${bin}" data-low="${isLow ? 1 : 0}"` +
     ` title="标记此点在双臂中心区(中间件上方重叠区)内: 回放走向它前抢中心锁,走到其后第一个非标记点(退出段走完)才交锁;都不标=整段互斥"` +
     ` style="cursor:pointer;">${w.center ? '●中点' : '○中点'}</span>` +
-    `<span class="badge ${w.wait_s ? 'on' : 'off'}" data-op="wpw" data-arm="${arm}" data-act="${name}" data-index="${i}" data-bin="${bin}" data-wait="${w.wait_s || ''}"` +
+    `<span class="badge ${w.wait_s ? 'on' : 'off'}" data-op="wpw" data-arm="${arm}" data-act="${name}" data-index="${i}" data-bin="${bin}" data-low="${isLow ? 1 : 0}" data-wait="${w.wait_s || ''}"` +
     ` title="到点等待: 回放走到此点(到位验证之后)停留 N 秒再走剩余段 —— 真空触发点同点配了等待时顺序=到点→等→触发真空;点我输入秒数,0=取消"` +
     ` style="cursor:pointer;">${w.wait_s ? '⏱' + w.wait_s + 's' : '⏱等'}</span>` +
     `<span class="muted" style="min-width:180px;">[${p.map(v => Math.round(v * 1000)).join(', ')}]mm</span>` +
     `<span class="muted" style="flex:1;min-width:120px;">${(w.created || '').slice(5)}${w.updated ? ' ↩' + w.updated.slice(5) : ''}</span>` +
-    `<button data-op="wpow" data-arm="${arm}" data-act="${name}" data-index="${i}" data-bin="${bin}" title="移臂到此点要改的姿态后点我,用当前位姿覆盖点${label}">↩覆盖</button>` +
-    `<button data-op="wpdel" data-arm="${arm}" data-act="${name}" data-index="${i}" data-bin="${bin}" title="删除点${label}">✕删</button>` +
-    `<button data-op="wpmv" data-arm="${arm}" data-act="${name}" data-index="${i}" data-bin="${bin}" data-offset="-1"${(i <= lo) ? ' disabled' : ''} title="点${label} 前移一位">↑</button>` +
-    `<button data-op="wpmv" data-arm="${arm}" data-act="${name}" data-index="${i}" data-bin="${bin}" data-offset="1"${(hi !== null && i >= hi - 1) ? ' disabled' : ''} title="点${label} 后移一位">↓</button>`;
+    `<button data-op="wpow" data-arm="${arm}" data-act="${name}" data-index="${i}" data-bin="${bin}" data-low="${isLow ? 1 : 0}" title="移臂到此点要改的姿态后点我,用当前位姿覆盖点${label}">↩覆盖</button>` +
+    `<button data-op="wpdel" data-arm="${arm}" data-act="${name}" data-index="${i}" data-bin="${bin}" data-low="${isLow ? 1 : 0}" title="删除点${label}">✕删</button>` +
+    `<button data-op="wpmv" data-arm="${arm}" data-act="${name}" data-index="${i}" data-bin="${bin}" data-low="${isLow ? 1 : 0}" data-offset="-1"${(i <= lo) ? ' disabled' : ''} title="点${label} 前移一位">↑</button>` +
+    `<button data-op="wpmv" data-arm="${arm}" data-act="${name}" data-index="${i}" data-bin="${bin}" data-low="${isLow ? 1 : 0}" data-offset="1"${(hi !== null && i >= hi - 1) ? ' disabled' : ''} title="点${label} 后移一位">↓</button>`;
   return line;
 }
 
 // 仓列面板: wps=本列点 / idx0=本列首点在数组内的真实下标(左仓尾段=split)
-function flBinPane(arm, name, title, color, wps, bin, labelOff, idx0, note) {
+function flBinPane(arm, name, title, color, wps, bin, labelOff, idx0, note, low) {
+  const isLow = !!low;   // 分层放料: true=『第 1 次(低位)』列 / false=原点位(高位)
   const pane = document.createElement('div');
   pane.style.cssText =
     `flex:1;min-width:260px;border:1px dashed ${color};border-radius:6px;` +
@@ -2894,17 +2951,17 @@ function flBinPane(arm, name, title, color, wps, bin, labelOff, idx0, note) {
   bar.innerHTML =
     `<b style="color:${color};">${title}</b>` +
     `<span class="badge ${wps.length ? 'on' : 'off'}">${wps.length}点</span>` +
-    `<button class="primary" data-op="add" data-arm="${arm}" data-act="${name}" data-bin="${bin}">📌加点</button>` +
-    `<button data-op="del" data-arm="${arm}" data-act="${name}" data-bin="${bin}">🗑删末点</button>` +
-    `<button data-op="clear" data-arm="${arm}" data-act="${name}" data-bin="${bin}">🧹清空</button>` +
-    `<button data-op="play" data-arm="${arm}" data-act="${name}" data-bin="${bin}" title="试跑${title}整条路线(共享段+本列尾段)">▶试跑</button>`;
+    `<button class="primary" data-op="add" data-arm="${arm}" data-act="${name}" data-bin="${bin}" data-low="${isLow ? 1 : 0}">📌加点</button>` +
+    `<button data-op="del" data-arm="${arm}" data-act="${name}" data-bin="${bin}" data-low="${isLow ? 1 : 0}">🗑删末点</button>` +
+    `<button data-op="clear" data-arm="${arm}" data-act="${name}" data-bin="${bin}" data-low="${isLow ? 1 : 0}">🧹清空</button>` +
+    `<button data-op="play" data-arm="${arm}" data-act="${name}" data-bin="${bin}" data-low="${isLow ? 1 : 0}" title="试跑${title}${isLow ? '(只走这一列的低位路点)' : '整条路线(共享段+本列尾段)'}">▶试跑</button>`;
   pane.appendChild(bar);
   if (wps.length) {
     const sub = document.createElement('div');
     sub.style.cssText = 'display:flex;flex-direction:column;gap:2px;';
     wps.forEach((w, i) => sub.appendChild(
       flWpLine(arm, name, w, labelOff + i + 1, idx0 + i, bin,
-               idx0, idx0 + wps.length)));
+               idx0, idx0 + wps.length, isLow)));
     pane.appendChild(sub);
   } else {
     const e = document.createElement('div');
@@ -2917,7 +2974,7 @@ function flBinPane(arm, name, title, color, wps, bin, labelOff, idx0, note) {
 }
 
 // 双仓动作整块: 标题行(真空/说明) + 共享段(可调 split) + 左右两仓列
-function flBinActionRow(arm, name, a) {
+function flBinActionRow(arm, name, a, cfg) {
   const wps = a.waypoints || [];
   const b = a.bins || {};
   const split = Math.max(0, Math.min(b.split || 0, wps.length));
@@ -2935,6 +2992,7 @@ function flBinActionRow(arm, name, a) {
     ` style="flex:1;min-width:200px;color:#8aa7b0;background:transparent;border:1px dashed #456;border-radius:4px;padding:2px 6px;" />` +
     `<span class="badge ${wps.length ? 'on' : 'off'}">⬅${wps.length}</span>` +
     `<span class="badge ${tail.length ? 'on' : 'off'}">➡${tail.length}</span>` +
+    `<label title="直线到达: 各路点按示教位姿走笛卡尔直线(与吸取下探同一种走法),不走关节插值 —— 适合下降/放置这类短距离段;长距离转移段别开(关节回放更快更稳)(规划/到位失败会停线)"><input type="checkbox" data-op="lin" data-arm="${arm}" data-act="${name}"${a.linear ? ' checked' : ''} /> 直线</label>` +
     `<label>真空
        <select data-op="vev" data-arm="${arm}" data-act="${name}">
          <option value="none"${!vac ? ' selected' : ''}>无</option>
@@ -2970,16 +3028,58 @@ function flBinActionRow(arm, name, a) {
       flWpLine(arm, name, w, i + 1, i, 'L', 0, split)));
     sh.appendChild(sub);
   }
+  // B4 分层放料: 子块(按仓开关 + 每仓一列『第 1 次(低位)』)排在原点位两列之前
+  if (name === 'B4_place') box.appendChild(flTwoLevelBlock(arm, name, a, cfg));
   box.appendChild(sh);
   // 左右两仓列(并排)
   const cols = document.createElement('div');
   cols.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap;margin-top:2px;';
-  cols.appendChild(flBinPane(arm, name, '⬅ 左仓(料仓1)', '#6da8d4',
+  // B4 分层放料: 下面两列 = 高位(原点位,默认);『第 1 次(低位)』两列在上方子块里
+  const t1 = name === 'B4_place' ? ' · 高位(默认)' : '';
+  cols.appendChild(flBinPane(arm, name, `⬅ 左仓(料仓1)${t1}`, '#6da8d4',
                              wps.slice(split), 'L', split, split,
                              '左仓尾段为空:运行到共享段末点即停(补录放置/退出点)'));
-  cols.appendChild(flBinPane(arm, name, '➡ 右仓(料仓2)', '#d49a6d',
+  cols.appendChild(flBinPane(arm, name, `➡ 右仓(料仓2)${t1}`, '#d49a6d',
                              tail, 'R', split, 0,
                              '空=两仓走同一路线(左仓整条)—— 在右臂摆到右仓位后点『📌加点』补录'));
+  box.appendChild(cols);
+  return box;
+}
+
+// B4 分层放料子块(2026-12-10,仅 B4_place;排在原点位两列之前): 每仓"第 1 次走低位"的
+// 开关 + 『第 1 次(低位)』两列。**原点位 = 高位**(下面那两列;第 2 次起走它,也是
+// 没勾时的默认行为);勾上的仓第 1 次投放改走这里的低位点(第 3 次起沿用高位)。
+// 后端不支持(配置里没有 bins.two_level / B4.bins.low = 网页服务还没重启到新版)时
+// 只给一行提示、不出任何控件 —— 旧后端会忽略 low 字段,把"低位点"静默记进原点位列。
+function flTwoLevelBlock(arm, name, a, cfg) {
+  const box = document.createElement('div');
+  box.style.cssText = 'margin:4px 0 6px;border:1px dashed #c9a0dc;border-radius:6px;padding:4px 8px;font-size:13px;';
+  const bins = ((cfg.arms || {}).armright || {}).bins || {};
+  const tl = bins.two_level, low = (a.bins || {}).low;
+  if (!tl || !low) {
+    box.appendChild(flNote('📶 分层放料(同一个仓第 1 次走低位点,第 2 次起走高位的原点位;左右仓分别启停): 网页服务重启到新版后才可配置'));
+    return box;
+  }
+  const C = '#c9a0dc';
+  const tip = b => `勾上: 本次运行往${b === 'L' ? '⬅左仓' : '➡右仓'}的第 1 次投放走下面『` +
+    (b === 'L' ? '⬇ 左仓' : '⬇ 右仓') + '·第 1 次(低位)』列的点,第 2 次起走高位的原点位' +
+    '(第 3 次起同);每次启动重新从第 1 次算';
+  const bar = document.createElement('div');
+  bar.className = 'row';
+  bar.style.cssText = 'align-items:center;flex-wrap:wrap;gap:8px;';
+  bar.innerHTML =
+    `<b style="color:${C};">📶 分层放料</b>` +
+    `<label title="${tip('L')}"><input type="checkbox" data-op="twolevel" data-bin="L"${tl.L ? ' checked' : ''} /> ⬅ 左仓</label>` +
+    `<label title="${tip('R')}"><input type="checkbox" data-op="twolevel" data-bin="R"${tl.R ? ' checked' : ''} /> ➡ 右仓</label>` +
+    '<span class="muted">勾上的仓: 第 1 次走下面『第 1 次(低位)』列的点,第 2 次起走高位的原点位;' +
+    '勾选即保存,对下次启动生效</span>';
+  box.appendChild(bar);
+  const cols = document.createElement('div');
+  cols.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap;margin-top:2px;';
+  cols.appendChild(flBinPane(arm, name, '⬇ 左仓·第 1 次(低位)', C, low.L || [], 'L', 0, 0,
+                             '未示教: 把臂摆到左仓第 1 次的放料位后点『📌加点』(左仓没勾分层放料时用不到)', true));
+  cols.appendChild(flBinPane(arm, name, '⬇ 右仓·第 1 次(低位)', C, low.R || [], 'R', 0, 0,
+                             '未示教: 把臂摆到右仓第 1 次的放料位后点『📌加点』(右仓没勾分层放料时用不到)', true));
   box.appendChild(cols);
   return box;
 }
@@ -3221,6 +3321,17 @@ function flGripDoneBox(r, slot, title, verb, extra) {
   return flAutoBox('#6da8d4', title, [[verb, t], ...extra]);
 }
 
+// 右臂 · B4 之后: 分层放料标注(按已保存的配置现算;双仓没启用或两仓都没勾 = 不显示)
+function flTwoLevelNote(r) {
+  const rb = ((r.config.arms || {}).armright || {}).bins || {};
+  const tl = rb.two_level || {};
+  if (!rb.enabled || !(tl.L || tl.R)) return null;
+  const how = on => on ? '第 1 次走『第 1 次(低位)』列的点,第 2 次起走高位的原点位'
+    : '未启用(每次都走高位原点位)';
+  return flAutoBox('#c9a0dc', '📶 分层放料(自动 · 每次启动从各仓的第 1 次算)', [
+    ['⬅ 左仓', how(tl.L)], ['➡ 右仓', how(tl.R)]]);
+}
+
 // 动作卡之后插入: ⇣ 分隔行 + 自动步骤块(顺序 = 实际执行顺序)
 function flAppendAfter(el, arm, name, r, seps) {
   const cfg = r.config;
@@ -3239,6 +3350,7 @@ function flAppendAfter(el, arm, name, r, seps) {
     } else {
       put(sep);
     }
+    if (arm === 'armright' && name === 'B4_place') put(flTwoLevelNote(r));
     return;
   }
   // ---- 流水线3(裁剪) ----
@@ -3273,6 +3385,7 @@ function flAppendAfter(el, arm, name, r, seps) {
       '📨 EMPTY',
       '闭爪之后才置 EMPTY(先夹紧再交令牌): 通知左臂"右臂已取走",升降台才会降到中间点接下一轮']]));
   } else if (name === 'B4_place') {
+    put(flTwoLevelNote(r));                 // 分层放料(勾了才显示): 说明这一轮 B4 走哪层
     put(flGripDoneBox(r, 'B4_place', '👐 放料收尾(自动)', '✋ 松爪', []));
   }
 }
@@ -3328,7 +3441,7 @@ function flRenderActions(arm, containerId, r) {
   for (const name of Object.keys(acts)) {
     const a = acts[name];
     if (binsOn && ['B3_transfer', 'B4_place', 'B5_extra'].includes(name)) {
-      el.appendChild(flBinActionRow(arm, name, a));
+      el.appendChild(flBinActionRow(arm, name, a, cfg));
       flAppendAfter(el, arm, name, r, seps);
       continue;
     }
@@ -3346,7 +3459,8 @@ function flRenderActions(arm, containerId, r) {
       `<button data-op="del" data-arm="${arm}" data-act="${name}">🗑删末点</button>` +
       `<button data-op="clear" data-arm="${arm}" data-act="${name}">🧹清空</button>` +
       `<button data-op="play" data-arm="${arm}" data-act="${name}">▶试跑</button>` +
-      `<label>真空
+      `<label title="直线到达: 各路点按示教位姿走笛卡尔直线(与吸取下探同一种走法),不走关节插值 —— 适合下降/放置这类短距离段;长距离转移段别开(关节回放更快更稳)(规划/到位失败会停线)"><input type="checkbox" data-op="lin" data-arm="${arm}" data-act="${name}"${a.linear ? ' checked' : ''} /> 直线</label>` +
+    `<label>真空
          <select data-op="vev" data-arm="${arm}" data-act="${name}">
            <option value="none"${!vac ? ' selected' : ''}>无</option>
            <option value="grab"${vac && vac.event === 'grab' ? ' selected' : ''}>吸取</option>
@@ -3403,21 +3517,41 @@ async function flHandleAction(e) {
   const kIn = row.querySelector('[data-op="vk"]');
   try {
     const bin = btn.dataset.bin || 'L';       // 双仓: L=左仓 / R=右仓尾段
+    // 分层放料(仅 B4,2026-12-10): data-low="1" 的按钮 = 该仓『第 1 次(低位)』列;
+    // 其余按钮 data-low="0"(原点位=高位;请求体带 low:false,旧后端会忽略)
+    const low = btn.dataset.low === '1';
+    const binName = bin === 'R' ? '➡右仓' : '⬅左仓';
+    const where = low ? `${binName}『第 1 次(低位)』的` : '';
+    if (op === 'twolevel') {
+      // B4 分层放料开关(按仓): 勾选即保存,两个仓的勾选状态一起写;对下次启动生效
+      if (e.type !== 'change') return;
+      const tl = {};
+      btn.closest('.row').querySelectorAll('[data-op="twolevel"]')
+        .forEach(c => { tl[c.dataset.bin] = c.checked; });
+      await API.flConfigSet({ armright: { bins: { two_level: tl } } });
+      toast(`${binName}分层放料已${btn.checked ? '启用' : '停用'}(对下次启动生效)`, 'success');
+      flRefresh();
+      return;
+    }
     if (op === 'add') {
-      const r = await API.flWpAdd(arm, act, bin);
-      toast(`已加${bin === 'R' ? '右仓尾段' : ''}路点(共 ${r.count} 点)`, 'success');
+      const r = await API.flWpAdd(arm, act, bin, low);
+      toast(low ? `已加${binName}『第 1 次(低位)』路点(共 ${r.count} 点)`
+               : `已加${bin === 'R' ? '右仓尾段' : ''}路点(共 ${r.count} 点)`, 'success');
       flRefresh();
     } else if (op === 'del') {
       const r = await API.flConfigGet();
       const a2 = r.config.arms[arm].actions[act];
-      const n = bin === 'R'
+      const n = low ? ((((a2.bins || {}).low || {})[bin]) || []).length
+        : bin === 'R'
         ? ((a2.bins || {}).tail || []).length : a2.waypoints.length;
       if (!n) return toast('没有路点', '');
-      await API.flWpDelLast(arm, act, n - 1, bin);
+      await API.flWpDelLast(arm, act, n - 1, bin, low);
       flRefresh();
     } else if (op === 'clear') {
-      if (bin === 'R' && !confirm(`清空 ${act} 的右仓尾段?(左仓路线不动)`)) return;
-      await API.flWpClear(arm, act, bin);
+      const q = low ? `清空 ${act} 的${binName}『第 1 次(低位)』路点?(高位原点位不动)`
+        : bin === 'R' ? `清空 ${act} 的右仓尾段?(左仓路线不动)` : '';
+      if (q && !confirm(q)) return;
+      await API.flWpClear(arm, act, bin, low);
       flRefresh();
     } else if (op === 'split') {
       if (e.type !== 'change') return;
@@ -3427,22 +3561,22 @@ async function flHandleAction(e) {
       flRefresh();
     } else if (op === 'wpow') {
       const i = +btn.dataset.index;
-      if (!confirm(`用当前臂位姿覆盖 ${act} 的点${i + 1}?(其余点不动)`)) return;
-      const r = await API.flWpOverwrite(arm, act, i, bin);
+      if (!confirm(`用当前臂位姿覆盖 ${act} 的${where}点${i + 1}?(其余点不动)`)) return;
+      const r = await API.flWpOverwrite(arm, act, i, bin, low);
       toast(`点${i + 1} 已覆盖为当前位姿`, 'success');
       flRefresh();
     } else if (op === 'wpdel') {
       const i = +btn.dataset.index;
-      if (!confirm(`删除 ${act} 的点${i + 1}?`)) return;
-      await API.flWpDelLast(arm, act, i, bin);
+      if (!confirm(`删除 ${act} 的${where}点${i + 1}?`)) return;
+      await API.flWpDelLast(arm, act, i, bin, low);
       flRefresh();
     } else if (op === 'wpmv') {
-      await API.flWpMove(arm, act, +btn.dataset.index, +btn.dataset.offset, bin);
+      await API.flWpMove(arm, act, +btn.dataset.index, +btn.dataset.offset, bin, low);
       flRefresh();
     } else if (op === 'wpc') {
       const i = +btn.dataset.index;
       const on = btn.classList.contains('on');
-      await API.flCenterMark(arm, act, i, !on, bin);
+      await API.flCenterMark(arm, act, i, !on, bin, low);
       toast(`点${i + 1} ${on ? '取消中点' : '已标中点'}`, 'success');
       flRefresh();
     } else if (op === 'wpw') {
@@ -3453,7 +3587,7 @@ async function flHandleAction(e) {
       const s = parseFloat(v);
       if (Number.isNaN(s) || s < 0 || s > 60)
         return toast('秒数需在 0~60 之间', 'error');
-      await API.flWpWait(arm, act, i, s, bin);
+      await API.flWpWait(arm, act, i, s, bin, low);
       toast(`点${i + 1} ${s > 0 ? `到点等 ${s}s` : '取消等待'}`, 'success');
       flRefresh();
     } else if (op === 'title') {
@@ -3463,9 +3597,21 @@ async function flHandleAction(e) {
       await API.flTitle(arm, act, t);
       toast(`${act.split('_')[0]} 说明已更新`, 'success');
     } else if (op === 'play') {
-      await API.flPlay(arm, act, bin);
-      toast(`试跑启动${bin === 'R' ? '(右仓路线)' : ''}(段间可停)`, 'success');
+      await API.flPlay(arm, act, bin, low);
+      toast(`试跑启动${low ? `(${binName}·第 1 次(低位))` : bin === 'R' ? '(右仓路线)' : ''}`
+            + '(段间可停)', 'success');
       flPoll(true);
+    } else if (op === 'lin') {
+      // 动作『直线到达』开关: 勾选即保存(只有 change 事件才存;click 先到,直接放过)
+      if (e.type !== 'change') return;
+      try {
+        await API.flLinear(arm, act, btn.checked);
+      } catch (err) {
+        btn.checked = !btn.checked;          // 没存上就弹回原状
+        throw err;
+      }
+      toast(`${act.split('_')[0]} ${btn.checked ? '已改为直线到达: 各路点走笛卡尔直线'
+                                         : '已改回关节回放'}(对下次回放生效)`, 'success');
     } else if (op === 'vev' || op === 'vat' || op === 'vk') {
       const ev = evSel.value;
       const at = atSel.value === 'k' ? String(Math.max(0, +kIn.value || 0))

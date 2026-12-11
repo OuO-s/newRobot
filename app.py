@@ -84,6 +84,11 @@ _PICK_LOCK = threading.Lock()
 
 # 双臂流水线(与一步到位模块互斥: 都会动左臂/占相机租约)
 _FLOW = FlowRunner()
+# 告警中心里 owner="flow" 的恢复入口 = 这个**常驻**的 _FLOW(横幅「继续」/外部系统
+# POST /api/alerts/resume 都经它放行流水线的挂起)。只在这里登记一次: 别的代码会
+# 新建一次性的 FlowRunner(如单动作试跑),入口不能跟着"谁最后构造谁接管"
+# (2026-12-10 事故: 试跑把入口顶掉,横幅「继续」点了不放行)。
+alert_center.ALERTS.register_resumer("flow", _FLOW._resume_from_alert)
 _MAIN_LOOP = None        # uvicorn 主事件循环(lifespan 里记下): 告警中心的「重新启动」
                          # 要从工作线程调异步端点 flow_start,靠它回到主循环
 _TEST_PLAY: dict = {}          # 单动作试跑 {"runner","loop","thread"}
@@ -111,6 +116,7 @@ POSE_MODEL_LABELS = {          # 展示名; 未列出的文件直接显示文件
     "weilong_pose_best_20261005_896.pt": "魔芋爽袋 896(10-05 备份)",
     "haidai_best.pt": "海带(凤池) 640 · 2026-11-21",
     "weilong_pose_v5_best.pt": "魔芋爽袋 箱内 960(pose_v5 · 11-27, conf≥0.5)",
+    "weilong_pose_v6_best.pt": "魔芋爽袋 箱内 1280(pose_v6 · 12-04, conf≥0.5)",
 }
 
 # camera_bridge 子进程(ROS2 彩色话题直订阅 → 本地 HTTP 帧服务)。
@@ -3074,6 +3080,38 @@ def pick_teach_hover_pose(clear: bool = False):
             "hint": "悬停位已更新;吸取将: 扫描位扫描→关节回放悬停位→小行程下探"}
 
 
+@app.post("/api/pick/teach/avoid_pose")
+def pick_teach_avoid_pose(clear: bool = False):
+    """存/清除吸取过渡点(不动臂)。2026-12-11: 识别完先到这个示教点,再从
+    它一段直线去袋心 —— A1/扫描位到深袋的斜线会擦筐底/下层袋。走直线,
+    规划不出时吸取页发人工干预、流水线挂起(与直达一致);点由人示教,
+    开关在『物料检测』页『过渡点』勾选(?clear=1 只清点位,开关另存)。"""
+    robot = _pick_robot()
+    cfg = pick_store.load_config()
+    if clear:
+        cfg["avoid_pose"] = None
+        pick_store.save_config(cfg)
+        return {"ok": True, "avoid_pose": None,
+                "hint": "过渡点已清除(开关若仍勾着,吸取会自动走直达)"}
+    arm = cfg.get("arm", "armleft")
+    try:
+        q = robot.get_joint_angles().get(arm) or []
+        ep = robot.get_end_poses().get(arm) or {}
+    except RobotError as e:
+        raise _err(str(e), 502)
+    if not q or not ep.get("position"):
+        raise _err("读取当前关节/位姿失败(臂未上电?)", 502)
+    cfg["avoid_pose"] = {
+        "joints_deg": [round(float(v), 3) for v in q],
+        "end_pose": ep,
+        "created": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    pick_store.save_config(cfg)
+    return {"ok": True, "avoid_pose": cfg["avoid_pose"],
+            "hint": "过渡点已保存;勾选『过渡点』后: 识别完 → 过渡点 → 袋心,"
+                    "吸完原路先退回过渡点"}
+
+
 @app.post("/api/pick/teach/align")
 def pick_teach_align(body: PickAlignBody):
     """人工微调吸嘴到正确吸附点后存残差 + 对准姿态基准。"""
@@ -3227,6 +3265,13 @@ class FlowArmActionBody(FlowArmBody):
     # 双仓投放(流水线3 右臂): L=左仓路点(缺省,原行为)/ R=右仓尾段。
     # 仅 B3/B4/B5 支持 R;其它动作传 R 由 flow_store 拒绝
     bin: str = "L"
+    # B4 分层放料(2026-12-10): true=该仓『第 1 次(低位)』那套路点(仅右臂
+    # B4_place 支持,别的动作/臂一律 400);缺省 false=原点位(高位,原行为)
+    low: bool = False
+    # level 是 12-10 上午那版页面(只存在了一小时,当时的语义=『第 2 次(高位)』)
+    # 带的旧字段,留着只为拦没刷新的旧页面: 只认缺省/1(=原点位,等价于不带),
+    # 其余一律 400 —— 不拦的话,旧页面在那一列加点/删点会落到原点位上
+    level: int = 1
 
 
 class FlowWpDelBody(FlowArmActionBody):
@@ -3286,6 +3331,25 @@ def _flow_bin(s: str | None) -> str:
     if b not in ("L", "R"):
         raise _err('bin 只能是 "L"(左仓)/"R"(右仓)', 400)
     return b
+
+
+def _flow_low(arm: str, action: str, low, level) -> bool:
+    """分层放料的"低位"标记归一 → 这次操作的是不是该仓『第 1 次(低位)』那套路点。
+    low=true 仅右臂 B4_place 支持,别的动作/臂一律 400。
+    level=旧页面带的废弃字段(见 FlowArmActionBody): 缺省/1 放行,其余 400。"""
+    try:
+        lv = int(level if level is not None else 1)
+    except (TypeError, ValueError):
+        lv = -1
+    if lv != 1:
+        raise _err("level=2 已废弃: 分层放料已改成『原点位=高位(默认)、新加的"
+                   "=第 1 次(低位)』,操作低位那套请带 low=true —— 页面版本旧了,"
+                   "请刷新后再点", 400)
+    low = bool(low)
+    if low and (arm != "armright" or action != flow_store.TWO_LEVEL_ACTION):
+        raise _err(f"分层放料仅右臂 {flow_store.TWO_LEVEL_ACTION} 支持(low=true)",
+                   400)
+    return low
 
 
 def _flow_guard_moving():
@@ -3465,6 +3529,8 @@ def flow_teach_waypoint(body: FlowArmActionBody):
     _flow_guard_moving()
     robot = _pick_robot()
     arm = _flow_arm(body.arm)
+    b = _flow_bin(body.bin)
+    low = _flow_low(arm, body.action, body.low, body.level)
     try:
         q = robot.get_joint_angles().get(arm) or []
         ep = robot.get_end_poses().get(arm) or {}
@@ -3478,21 +3544,26 @@ def flow_teach_waypoint(body: FlowArmActionBody):
                                         {"position": [float(v) for v in pos],
                                          "orientation": [float(v)
                                                          for v in quat]},
-                                        bin=_flow_bin(body.bin))
+                                        bin=b, low=low)
     except ValueError as e:
         raise _err(str(e), 400)
-    b = _flow_bin(body.bin)
     a = flow_store.load_config()["arms"][arm]["actions"][body.action]
-    count = (len((a.get("bins") or {}).get("tail") or []) if b == "R"
-             else len(a["waypoints"]))
-    return {"ok": True, "waypoint": wp, "bin": b, "count": count}
+    if low:
+        count = len(flow_store.low_waypoints(a, b))
+    else:      # 与引入分层放料之前同口径: 左仓=waypoints,右仓=右仓尾段
+        count = (len((a.get("bins") or {}).get("tail") or []) if b == "R"
+                 else len(a["waypoints"]))
+    return {"ok": True, "waypoint": wp, "bin": b, "low": low, "count": count}
 
 
 @app.post("/api/flow/teach/waypoint/delete")
 def flow_teach_waypoint_del(body: FlowWpDelBody):
+    arm = _flow_arm(body.arm)
     try:
-        flow_store.delete_waypoint(_flow_arm(body.arm), body.action,
-                                   body.index, bin=_flow_bin(body.bin))
+        flow_store.delete_waypoint(arm, body.action, body.index,
+                                   bin=_flow_bin(body.bin),
+                                   low=_flow_low(arm, body.action, body.low,
+                                                 body.level))
     except ValueError as e:
         raise _err(str(e), 400)
     return {"ok": True}
@@ -3504,6 +3575,8 @@ def flow_teach_waypoint_overwrite(body: FlowWpDelBody):
     _flow_guard_moving()
     robot = _pick_robot()
     arm = _flow_arm(body.arm)
+    b = _flow_bin(body.bin)
+    low = _flow_low(arm, body.action, body.low, body.level)
     try:
         q = robot.get_joint_angles().get(arm) or []
         ep = robot.get_end_poses().get(arm) or {}
@@ -3517,7 +3590,7 @@ def flow_teach_waypoint_overwrite(body: FlowWpDelBody):
             arm, body.action, body.index, q,
             {"position": [float(v) for v in pos],
              "orientation": [float(v) for v in quat]},
-            bin=_flow_bin(body.bin))
+            bin=b, low=low)
     except ValueError as e:
         raise _err(str(e), 400)
     return {"ok": True, "waypoint": wp}
@@ -3527,10 +3600,12 @@ def flow_teach_waypoint_overwrite(body: FlowWpDelBody):
 def flow_teach_waypoint_move(body: FlowWpMoveBody):
     """第 index 个路点与相邻路点交换位置(offset=-1/+1)。"""
     _flow_guard_moving()
+    arm = _flow_arm(body.arm)
     try:
-        flow_store.move_waypoint(_flow_arm(body.arm), body.action,
-                                 body.index, body.offset,
-                                 bin=_flow_bin(body.bin))
+        flow_store.move_waypoint(arm, body.action, body.index, body.offset,
+                                 bin=_flow_bin(body.bin),
+                                 low=_flow_low(arm, body.action, body.low,
+                                               body.level))
     except ValueError as e:
         raise _err(str(e), 400)
     return {"ok": True}
@@ -3540,10 +3615,12 @@ def flow_teach_waypoint_move(body: FlowWpMoveBody):
 def flow_teach_center_mark(body: FlowCenterMarkBody):
     """设置/取消路点的"中点"标记(双臂中心互斥按路点细化,不动臂)。"""
     _flow_guard_moving()
+    arm = _flow_arm(body.arm)
     try:
-        wp = flow_store.mark_center(_flow_arm(body.arm), body.action,
-                                    body.index, body.center,
-                                    bin=_flow_bin(body.bin))
+        wp = flow_store.mark_center(arm, body.action, body.index, body.center,
+                                    bin=_flow_bin(body.bin),
+                                    low=_flow_low(arm, body.action, body.low,
+                                                  body.level))
     except ValueError as e:
         raise _err(str(e), 400)
     return {"ok": True, "waypoint": wp,
@@ -3554,10 +3631,13 @@ def flow_teach_center_mark(body: FlowCenterMarkBody):
 def flow_teach_waypoint_wait(body: FlowWpWaitBody):
     """设置/取消路点的"到点等待"(回放到该点后停留 N 秒,不动臂)。"""
     _flow_guard_moving()
+    arm = _flow_arm(body.arm)
     try:
-        wp = flow_store.set_waypoint_wait(_flow_arm(body.arm), body.action,
-                                          body.index, body.seconds,
-                                          bin=_flow_bin(body.bin))
+        wp = flow_store.set_waypoint_wait(arm, body.action, body.index,
+                                          body.seconds,
+                                          bin=_flow_bin(body.bin),
+                                          low=_flow_low(arm, body.action, body.low,
+                                                        body.level))
     except ValueError as e:
         raise _err(str(e), 400)
     return {"ok": True, "waypoint": wp, "wait_s": wp.get("wait_s")}
@@ -3578,9 +3658,11 @@ def flow_teach_bin_split(body: FlowBinSplitBody):
 
 @app.post("/api/flow/teach/clear")
 def flow_teach_clear(body: FlowArmActionBody):
+    arm = _flow_arm(body.arm)
     try:
-        flow_store.clear_action(_flow_arm(body.arm), body.action,
-                                bin=_flow_bin(body.bin))
+        flow_store.clear_action(arm, body.action, bin=_flow_bin(body.bin),
+                                low=_flow_low(arm, body.action, body.low,
+                                              body.level))
     except ValueError as e:
         raise _err(str(e), 400)
     return {"ok": True}
@@ -3607,6 +3689,24 @@ def flow_action_title(body: FlowTitleBody):
     return {"ok": True, "title": t}
 
 
+class FlowLinearBody(FlowArmActionBody):
+    linear: bool
+
+
+@app.post("/api/flow/action/linear")
+def flow_action_linear(body: FlowLinearBody):
+    """动作『直线到达』开关(2026-12-10): True=各路点按示教位姿走笛卡尔直线
+    (与吸取下探同一种走法),False=关节插值回放(原行为)。"""
+    arm = _flow_arm(body.arm)
+    try:
+        flow_store._action(flow_store.load_config(), arm, body.action)   # 槽位校验
+        lin = flow_store.set_action_linear(arm, body.action,
+                                           bool(body.linear))
+    except ValueError as e:
+        raise _err(str(e), 400)
+    return {"ok": True, "arm": arm, "action": body.action, "linear": lin}
+
+
 @app.post("/api/flow/action/play")
 def flow_action_play(body: FlowArmActionBody):
     """单动作试跑(回放该动作全部路点,含真空触发)。"""
@@ -3631,12 +3731,14 @@ def flow_action_play(body: FlowArmActionBody):
         # 空动作不再拒:run_once 会提示"无路点,跳过"后正常结束
         # (与流水线循环同语义,2026-11-09)
         bin = _flow_bin(body.bin)
+        low = _flow_low(arm, body.action, body.low, body.level)   # 分层放料低位
         th = threading.Thread(target=loop.run_once,
-                              args=(body.action, bin), daemon=True,
+                              args=(body.action, bin, low), daemon=True,
                               name=f"flow-test-{arm}")
         _TEST_PLAY = {"runner": runner, "loop": loop, "thread": th}
         th.start()
-    return {"ok": True, "arm": arm, "action": body.action, "bin": bin}
+    return {"ok": True, "arm": arm, "action": body.action, "bin": bin,
+            "low": low}
 
 
 @app.post("/api/flow/action/play/stop")

@@ -34,6 +34,12 @@ DEFAULTS: dict = {
     "hover_mm": 6.0,             # 终点 = 袋面 + hover
     "motion_mode": "direct",     # direct=扫描位→袋心一段直线 / corridor=分段走廊
     "return_mode": "safe",       # safe=吸完沿下探来路原路返回 / none=吸完不动
+    "avoid_gate": False,         # 过渡点(2026-12-11): 识别完先到一个示教点,
+                                 # 再从那里直接去袋心吸取 —— A1/扫描位到深袋
+                                 # 的斜线会擦筐底/下层袋,过渡点由人示教
+                                 # (『📌 存当前为过渡点』),走直线、失败可挂起;
+                                 # 吸完原路返回会自动先退回过渡点再回 A1
+    "avoid_pose": None,          # {"joints_deg","end_pose","created"} 过渡点示教位姿
     "precheck_after_scan": True, # 扫描后逐袋 dry-IK 预检(表内标可达)
     "cruise_clearance_mm": 40.0, # 越顶走廊 = 最高袋面 + clearance
     "press_mm": 0.0,             # 到位后下压(0..10,首跑默认 0)
@@ -143,6 +149,10 @@ def update_config(patch: dict) -> dict:
             raise ValueError("return_mode 只能是 none/safe")
         if k == "precheck_after_scan":
             v = bool(v)
+        if k == "avoid_gate":
+            v = bool(v)
+        if k == "avoid_pose" and v is not None and not isinstance(v, dict):
+            raise ValueError("avoid_pose 必须是点位 dict 或 null")
         if k == "vacuum":
             v = {"mode": str(v.get("mode", "manual")),
                  "gripper_position": float(v.get("gripper_position", 0)),

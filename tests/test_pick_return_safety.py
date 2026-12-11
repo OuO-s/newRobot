@@ -642,14 +642,19 @@ def t_lift():
           [p for p, _ in path] == [UP[0], H[0], L[0]], str(path))
 
     # (c) 吸取页: 吸完上抬后直接回扫描位,不回降袋面
+    # ⚠ 必须套 with_scan: mk_job 的 use_last_scan 默认为真,PickJob 会读
+    # pick_store.load_last_scan(盘上真实扫描)——不桩就随"今天盘上剩几袋"时过时不过
     START = list(SCAN_POS)
     def run(over, fail=None):
         arm = FakeArm(START, SCAN_RPY, SCAN_Q)
         if fail:
             arm.fail_when = fail
-        j = mk_job(mk_cfg(lift_mm=50.0, **over), arm, bag_index=2)
-        j.run()
-        return arm, j
+
+        def _go():
+            j = mk_job(mk_cfg(lift_mm=50.0, **over), arm, bag_index=2)
+            j.run()
+            return j
+        return arm, with_scan(_go)
     arm, j = run({})
     names = [n for n, *_ in arm.plans]
     check("page lift: 顺序 = direct, press, lift_off, return-1(直回扫描位)",
@@ -672,8 +677,12 @@ def t_lift():
           and close(arm.pos, lifted, 1e-9), f"{j.phase} {[n for n, *_ in arm.plans]}")
 
     arm = FakeArm(START, SCAN_RPY, SCAN_Q)
-    j = mk_job(mk_cfg(lift_mm=50.0), arm, bag_index=2, dry_run=True)
-    j.run()
+
+    def _dry():
+        jj = mk_job(mk_cfg(lift_mm=50.0), arm, bag_index=2, dry_run=True)
+        jj.run()
+        return jj
+    j = with_scan(_dry)
     check("page lift: 干跑只报参数、臂零运动、不规划上抬/回程",
           j.phase == "done" and not arm.moves
           and not any(n in ("lift_off",) or n.startswith("return")

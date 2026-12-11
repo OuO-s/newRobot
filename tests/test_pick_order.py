@@ -250,12 +250,14 @@ class FakeArm:
     def __init__(self):
         self.pos, self.rpy = list(SCAN_POS), list(SCAN_RPY)
         self.moves, self.plans = [], []
+        self.plan_log = []              # (相位名, 目标位置) —— 需要看"走到哪"的用例用
         self.fail = None                # fn(name) -> True 表示逆解失败
 
     def plan(self, job, pos, rpy):
         name = job.phase
         bad = bool(self.fail and self.fail(name))
-        self.plans.append(name)
+        self.plans.append(name)                      # 相位名(既有用例按集合用)
+        self.plan_log.append((name, [round(float(v), 4) for v in pos]))
         if bad:
             raise pf.RobotError("逆解规划失败: stub")
         self._next = list(pos), list(rpy)
@@ -1023,11 +1025,172 @@ def t_per_bag_residual():
           and pf._bag_tag({"order": 2, "label": "L2-2"}) == "L2-2(#2)")
 
 
+AVOID_POS = [0.15, 0.20, 0.70]
+AVOID_RPY = [90.0, -10.0, 0.0]
+
+
+def _avoid_pose():
+    return {"created": "t", "joints_deg": [0.0] * 7,
+            "end_pose": {"position": list(AVOID_POS),
+                         "orientation": pf.rpy_to_quat(AVOID_RPY)}}
+
+
+def t_avoid_gate():
+    """过渡点(2026-12-11, avoid_gate): 识别完先到示教过渡点,再一段直线去袋心;
+    吸完原路退回自动先退到过渡点;关掉开关/没示教 = 与原来逐位一致。"""
+    # (a) 流水线: 调用顺序 过渡点 → 袋心 → 真空 → (回程先退回过渡点)
+    rn, lo, calls, undo = _mk_loop(
+        ROWS, mk_cfg(avoid_gate=True, avoid_pose=_avoid_pose(), return_mode="none"))
+    try:
+        lo.scan_and_pick(from_current=True)
+    finally:
+        undo()
+    names = [c[0] for c in calls]
+    check("过渡点(流水线): 顺序 = 过渡点 → 袋心 → 真空",
+          names == ["direct_gate", "direct", "vac"], str(names))
+    check("过渡点(流水线): 第一段目标 = 示教过渡点",
+          calls[0][1] == [round(v, 4) for v in AVOID_POS], str(calls[:1]))
+    check("过渡点(流水线): 第二段仍是袋心 aim",
+          calls[1][1] == [round(-0.07 + 0.00164, 4), round(-0.200 + 0.08962, 4),
+                          round(0.805 + 0.006, 4)], str(calls[1:2]))
+
+    # (b) 流水线 + 原路退回: 回程第一档 = 过渡点(来路含过渡点)
+    rn, lo, calls, undo = _mk_loop(
+        ROWS, mk_cfg(avoid_gate=True, avoid_pose=_avoid_pose()))
+    try:
+        lo.scan_and_pick(from_current=True)
+    finally:
+        undo()
+    ret = [c for c in calls if c[0].startswith("pick_retreat")]
+    check("过渡点(流水线): 原路退回第一档 = 过渡点",
+          ret and ret[0][1] == [round(v, 4) for v in AVOID_POS], str(ret))
+
+    # (c) 开关关掉 → 与原来一致
+    rn, lo, calls, undo = _mk_loop(
+        ROWS, mk_cfg(avoid_gate=False, avoid_pose=_avoid_pose(), return_mode="none"))
+    try:
+        lo.scan_and_pick(from_current=True)
+    finally:
+        undo()
+    check("过渡点(流水线): 开关关 → 仍是一段直达",
+          [c[0] for c in calls] == ["direct", "vac"], str([c[0] for c in calls]))
+
+    # (d) 开了开关但未示教 → 退回直达
+    rn, lo, calls, undo = _mk_loop(
+        ROWS, mk_cfg(avoid_gate=True, avoid_pose=None, return_mode="none"))
+    try:
+        lo.scan_and_pick(from_current=True)
+    finally:
+        undo()
+    check("过渡点(流水线): 开了但未示教 → 退回直达",
+          [c[0] for c in calls] == ["direct", "vac"], str([c[0] for c in calls]))
+
+    # (e) 过渡点规划不出 → 挂起等人工,不发运动(不留错状态)
+    errs = []
+
+    def plan_fail(name):
+        return name == "direct_gate"
+    rn, lo, calls, undo = _mk_loop(
+        ROWS, mk_cfg(avoid_gate=True, avoid_pose=_avoid_pose(), return_mode="none"),
+        plan_fail=plan_fail)
+    try:
+        lo.scan_and_pick(from_current=True)
+    except Exception as e:                                # noqa: BLE001
+        errs.append(e)
+    finally:
+        undo()
+    check("过渡点(流水线): 过渡点段规划不出 → 挂起/留待人工(不硬去袋心)",
+          [c[0] for c in calls] == ["direct_gate"], str(calls))
+
+    # (f) 吸取页 PickJob: 同样两段,且原路返回先回过渡点
+    def ok():
+        arm = FakeArm()
+        j = mk_job(mk_cfg(avoid_gate=True, avoid_pose=_avoid_pose()), arm, bag_index=1)
+        j.run()
+        return arm, j
+    arm, j = with_scan(ok)
+    aim = [round(-0.07 + 0.00164, 4), round(-0.200 + 0.08962, 4),
+           round(0.805 + 0.006, 4)]
+
+    def _at(p, t):
+        return all(abs(a - b) < 1e-6 for a, b in zip(p, t))
+    plan_tgts = [t for _n, t in arm.plan_log]
+    want_tgts = [[round(v, 4) for v in AVOID_POS], aim]
+    check("过渡点(吸取页): 成功,去程 = 过渡点 → 袋心",
+          j.phase == "done" and plan_tgts[:2] == want_tgts,
+          f"{j.phase} {j.error} plans={plan_tgts[:3]}")
+    # 用户 2026-12-11: 回了过渡点就不用再回吸取位 —— 返回终点 = 过渡点
+    ret = plan_tgts[2:]
+    check("过渡点(吸取页): 原路退回只回过渡点就停(不再回吸取位)",
+          len(ret) == 1 and _at(ret[0], AVOID_POS), str(ret))
+
+
+def t_row_lower():
+    """过渡点只对"画面靠下那排"生效(2026-12-11 用户口径: 按行不按层)。
+
+    行 = 前后两排(基座 x 不同),位号奇偶会随装箱翻转不可靠 —— 用两排的
+    检测质心画面 py 比较自校准。"""
+    def _at(p, t):
+        return all(abs(a - b) < 1e-6 for a, b in zip(p, t))
+
+    def bag(x, py, slot):
+        return {"p_base": [x, -0.30, 0.60], "centroid": [300.0, py],
+                "order": slot, "layer": 1, "cls": "back", "conf": 0.9,
+                "z_mm": 480.0, "label": f"L1-{slot}"}
+    # 12-09 实测形状: x≈+100 那排画面 py≈315(下面), x≈-60 那排 py≈150(上面)
+    rows = [bag(0.100, 315, 1), bag(-0.060, 150, 2),
+            bag(0.090, 312, 3), bag(-0.070, 152, 4)]
+    lo, why = pf.row_is_lower(rows, rows[0])
+    check("分行: x 大那排画面靠下 → 算下面行", lo is True, why)
+    up, _ = pf.row_is_lower(rows, rows[1])
+    check("分行: x 小那排画面靠上 → 不算下面行", up is False)
+    # 反过来(相机视角互换): x 小那排 py 更大 → 它就是下面行
+    rows2 = [bag(0.100, 150, 1), bag(-0.060, 315, 2)]
+    check("分行: 换视角也按检测到的画面上下判(不写死 x 符号)",
+          pf.row_is_lower(rows2, rows2[1])[0] is True
+          and pf.row_is_lower(rows2, rows2[0])[0] is False)
+    # 只有一排/没质心 → 保守按下面行(多走一次过渡点比擦筐底好)
+    check("分行: 只有一排 → 保守按下面行",
+          pf.row_is_lower([bag(0.1, 315, 1)], rows[0])[0] is True)
+    check("分行: 无质心(旧扫描数据) → 保守按下面行",
+          pf.row_is_lower([{"p_base": [0.1, -0.3, 0.6]},
+                           {"p_base": [-0.06, -0.3, 0.6]}], {"p_base": [0.1, -0.3, 0.6]})[0] is True)
+
+    # 流水线: 直接看 _pick_candidate 返回的"返回终点"(start_pos/rpy)与来路
+    pcfg = mk_cfg(avoid_gate=True, avoid_pose=_avoid_pose())
+    rn, lo_, calls, undo = _mk_loop(rows, pcfg)
+    try:
+        ctx_lo = lo_._pick_candidate(pcfg, dict(rows[0]), [dict(r) for r in rows])
+        ctx_up = lo_._pick_candidate(pcfg, dict(rows[1]), [dict(r) for r in rows])
+    finally:
+        undo()
+    names = [c[0] for c in calls]
+    check("流水线分行: 下面行 → 先过渡点再去袋心", "direct_gate" in names, str(names))
+    check("流水线分行: 下面行的返回终点 = 过渡点(不回 A1)",
+          ctx_lo is not None and _at(ctx_lo["start_pos"],
+                                     [round(v, 4) for v in AVOID_POS]),
+          str(ctx_lo and ctx_lo["start_pos"]))
+    check("流水线分行: 下面行的来路首档 = 过渡点(回程按来路退)",
+          ctx_lo is not None and _at(ctx_lo["path"][0][0],
+                                     [round(v, 4) for v in AVOID_POS]),
+          str(ctx_lo and ctx_lo["path"][:1]))
+    # 两袋各走一次: 下面行 = [过渡点, 袋心]; 上面行 = [袋心] 一段
+    check("流水线分行: 上面行 → 不走过渡点(整轮只有 1 次 direct_gate)",
+          ctx_up is not None and names == ["direct_gate", "direct", "direct"],
+          str(names))
+    check("流水线分行: 上面行的返回终点 = 下探前位姿(A1)",
+          ctx_up is not None and _at(ctx_up["start_pos"],
+                                     [round(v, 4) for v in SCAN_POS]),
+          str(ctx_up and ctx_up["start_pos"]))
+
+
 def main():
     t_real_scans()
     t_full_box_progress()
     t_layers()
     t_pickjob_no_fallback()
+    t_avoid_gate()
+    t_row_lower()
     t_flow_pick()
     t_flow_hold()
     t_intervention()

@@ -371,6 +371,29 @@ const click = async (el) => { await el.l.click(); await settle(); };
     assert.strictEqual(t[1], 'error');
     assert(t[0].includes('还有动作在执行'), JSON.stringify(toasts));
     assert.strictEqual(els.ivBanner.style.display, '', '横幅还在');
+    assert.strictEqual(resumes.length, 1, '这是真被拒(机构还在动): 不该改走直连流水线的接口');
+  });
+  await run('G10 告警中心没把放行送到(回『流水线当前没有在等人工处理』): 自动改走直连流水线的接口,照样放行', async () => {
+    // 12-10 事故: 单动作试跑把恢复入口顶掉后,横幅「继续」点了就是这个回答
+    snap = mkSnap([ALARM], [HELD]);
+    resumeAnswer = { ok: true, resumed: false, note: '流水线当前没有在等人工处理' };
+    await reset();
+    await click(els.ivResume);
+    assert.deepStrictEqual(resumes, [{ signal_id: 22 }, { signal_id: 22 }],
+                           '先走告警中心,没放行 → 再直连流水线,带同一个 signal_id');
+    assert(toasts.some(t => t[0] === '已继续: 重新扫描'), JSON.stringify(toasts));
+  });
+  await run('G11 非流水线挂起(启动被拦的重新启动)没有直连可退: 没放行就如实提示', async () => {
+    snap = mkSnap([{ id: 31, level: 'alarm', code: 'cutter_unreachable', source: 'flow',
+                     title: '启动被拦', count: 1, created_at: '15:00:00', message: 'x',
+                     hold: { owner: 'flow_restart', action: 'restart', since: 0 } }],
+                 [{ signal_id: 31, owner: 'flow_restart', action: 'restart',
+                    label: '▶ 重新启动流水线', title: '启动被拦', fix: '继续 = 重新启动。', waited_s: 0 }]);
+    resumeAnswer = { ok: true, resumed: false, note: '环节 flow_restart 没有登记恢复入口,无法放行' };
+    await reset();
+    await click(els.ivResume);
+    assert.deepStrictEqual(resumes, [{ signal_id: 31 }], '只走告警中心一次');
+    assert(toasts.some(t => t[1] === 'error' && t[0].includes('没有登记恢复入口')), JSON.stringify(toasts));
   });
   await run('G6 放行接口报非 404 错误: 提示失败,不回退旧接口重复放行', async () => {
     snap = mkSnap([ALARM], [HELD]);
@@ -440,6 +463,9 @@ MUTANTS = [
     ("自检4: 去掉旧接口回退的坏版本被 F3 抓到",
      "try { return await API.alGet(); } catch (e) { return API.ivGet(); }",
      "try { return await API.alGet(); } catch (e) { throw e; }", "[FAIL] F3"),
+    ("自检6: 去掉『告警中心没送到就直连流水线』回退的坏版本被 G10 抓到",
+     "r = await API.flManualResume({ signal_id: h.signal_id });   // 直连常驻流水线",
+     "r = r;   // 坏版本: 不回退", "[FAIL] G10"),
     ("自检5: 暂停中也给点「已处理」的坏版本被 F7 抓到",
      "document.getElementById('ivAck').style.display = ivHold ? 'none' : '';",
      "document.getElementById('ivAck').style.display = '';", "[FAIL] F7"),
@@ -461,10 +487,21 @@ def main():
     print(("[PASS] index.html 横幅/物料检测页元素 id 齐全" if not missing
            else f"[FAIL] index.html 缺 id: {missing}"))
     ok_html = not missing
-    # 页面引用的 app.js 版本号必须是这次改过的(浏览器才不会用旧缓存)
-    ver_ok = "app.js?v=20261209-alerts" in html
-    print(("[PASS] index.html 的 app.js 版本号已更新(浏览器不会用缓存的旧横幅逻辑)"
-           if ver_ok else "[FAIL] index.html 的 app.js 版本号没更新"))
+    # 页面引用的 app.js 版本号不能是"横幅逻辑还缺东西"的那些旧值(浏览器可能用着缓存)。
+    # 只列已知旧值、不做大小比较: 别的功能也提版本号,名字里带的词按字典序排在
+    # 前后都有可能,拿 >= 比会逼着别人绕着起名(12-10 另一个会话差点撞上)。
+    # 改了横幅逻辑时: 把当时的版本号加进 STALE_JS_TAGS,再提一个新的。
+    import re
+    STALE_JS_TAGS = {
+        "20261209-stall",        # 横幅改造之前
+        "20261209-alerts",       # 有两级横幅,缺「放行没送到就直连流水线」的回退
+        "20261210-twolevel2",    # 同上
+    }
+    m = re.search(r'app\.js\?v=([^"\']+)"', html)
+    ver = m.group(1) if m else ""
+    ver_ok = bool(ver) and ver not in STALE_JS_TAGS
+    print(("[PASS] index.html 的 app.js 版本号不是已知旧值(浏览器不会用旧横幅逻辑)"
+           if ver_ok else f"[FAIL] index.html 的 app.js 版本号是已知旧值({ver!r}): 横幅逻辑改过,要提版本号"))
     ok_html = ok_html and ver_ok
     css_ok = ".iv-banner.warn" in (WEB / "static" / "style.css").read_text(encoding="utf-8")
     print(("[PASS] style.css 有预警(黄)配色" if css_ok else "[FAIL] style.css 缺 .iv-banner.warn"))

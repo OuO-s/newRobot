@@ -419,6 +419,7 @@
             </select>
           </label>
           <label title="扫描后对每袋试做一次逆解规划(不动臂),表内标出不可达的袋"><input type="checkbox" id="pkPrecheck" /> 扫描后预检</label>
+          <label title="只对画面靠下那排袋生效(每排按检测到的画面上下自动判,上面那排直接去袋心不绕)。开启后: 下面那排识别完先到『过渡点』,再从过渡点一段直线去袋心(避免 A1/扫描位到深袋的斜线擦筐底);吸完退回过渡点就停,不再回吸取位。需先在下方『存当前为过渡点』。本页与流水线共用"><input type="checkbox" id="pkAvoidGate" /> 过渡点</label>
           <label title="整箱满层袋数:位号按它从右往左编(右端=1)">每层袋数 <input id="pkPerLayer" type="number" min="1" max="60" step="1" value="12" size="3" /></label>
           <label title="分层阈值:同一层里袋的高度差要小于它,相邻层的高度差要大于它(实测同层≤8mm、层距≈45mm)">分层阈值mm <input id="pkLayerMm" type="number" min="5" max="100" step="1" value="25" size="3" /></label>
           <label>下压mm <input id="pkPress" type="number" min="0" max="10" step="1" value="0" size="3" /></label>
@@ -449,6 +450,11 @@
           <button id="pkTeachHover">📌 存当前为悬停位(袋上方)</button>
           <button id="pkHoverClear">🗑 清除悬停位</button>
           <span class="muted" id="pkHoverInfo">已设时: 扫描→关节回放悬停位→小行程下探(料仓在工作空间边缘、扫描位直下会跳解时用)</span>
+        </div>
+        <div class="row">
+          <button id="pkTeachAvoid">📌 存当前为过渡点</button>
+          <button id="pkAvoidClear">🗑 清除过渡点</button>
+          <span class="muted" id="pkAvoidInfo">未设过渡点</span>
         </div>
         <div id="pkScanInfo" class="muted" style="margin-bottom:6px;">先手动把臂移到货架全景视角,存扫描位;之后扫描会自动回到该视角。
           整箱:层号 L1=最高层;位号按满层位置从右往左编(右端=1),层没满时默认空位在右边。吸取顺序 = 先高层后低层、层内从右到左(不分排)。</div>
@@ -811,7 +817,9 @@
             </select></label>
           <button id="flBinsSave" class="primary">💾保存</button>
           <span class="muted">B3 在共享段之后分仓(默认点3=料仓上方);B4/B5 整段分仓;
-            右仓列空=该动作两仓走同一路线。改完对下次启动生效。</span>
+            右仓列空=该动作两仓走同一路线。改完对下次启动生效。<br>
+            B4 另有『分层放料』: 原点位就是高位(默认);勾选后该仓第 1 次投放改走单独示教的低位点,
+            左右仓分别启用(见 B4 动作块内)。</span>
         </div>
         <div id="flActsRight"></div>
         <p class="muted" style="margin:6px 0 0;">动作之间想插夹爪操作(开合到目标值再等一会)→ 用下方
@@ -1168,6 +1176,6 @@
   </main>
 
   <div id="toast" class="toast"></div>
-  <script src="/static/app.js?v=20261209-alerts"></script>
+  <script src="/static/app.js?v=20261211-avoidgate"></script>
 </body>
 </html>
