@@ -4,7 +4,8 @@
 
 语义(当日按用户要求定稿): **原点位 = 高位**(左仓=waypoints,右仓=bins.tail;
 第 2 次起走它,也是不启用时的默认行为),『第 1 次(低位)』路点存在
-B4_place.bins.low[仓],启用后该仓第 1 次投放走它;左右仓分别启停。
+B4_place.bins.low[仓],启用后**每次到仓(每 K 轮一组)的第 1 轮**走它、组内其余轮走高位的原点位
+(2026-12-11 用户: 每次到仓都要分层);左右仓分别启停。
 不连机器人/相机/Jetson;回放用桩 _traj 记录下发的关节;IK/FK 用"末端位置=关节
 前三维"的假模型替身;配置存储指向临时副本(真实 flow_data 只读,收尾核指纹)。
 用法: /usr/bin/python3 -I tests/test_two_level.py(不带 -I 才多跑接口段 S12)"""
@@ -337,9 +338,9 @@ report("S2b 锁定只跑右仓时左仓的低位未示教不算阻断(本次运�
 flow_store.update_config({"armright": {"bins": {"only": "auto"}}})
 flow_store.record_waypoint("armright", "B4_place", [5] * 7, pose, bin="L", low=True)
 m2, w2 = rd()
-_ok = (not m2 and len(w2) == 1 and "第 2 次起走高位的原点位" in w2[0]
-       and "重新从第 1 次算" in w2[0])
-report("S2c 启用且已示教: 放行,提示第 1 次低位/第 2 次起高位原点位/每次启动重算",
+_ok = (not m2 and len(w2) == 1 and "每次到该仓(每 2 轮一次)的第 1 轮" in w2[0]
+       and "其余轮走高位的原点位" in w2[0])
+report("S2c 启用且已示教: 放行,提示每次到仓(每 K 轮一次)的第 1 轮走低位、其余轮走高位原点位",
        _ok, str(w2))
 flow_store.update_config({"armright": {"bins": {"enabled": False}}})
 m3, w3 = rd()
@@ -358,14 +359,39 @@ for cyc in range(6):                         # 左左 右右 左左(轮次 6,每
     lo.play_action("B4_place", reanchor=True)
 seq = b4_of(trajs)
 a = rn.runlog.of("action")
-_ok = (seq == [40.0, 20.0, 50.0, 30.0, 20.0, 20.0]
-       and lo._bin_drops == {"L": 4, "R": 2}
+_ok = (seq == [40.0, 20.0, 50.0, 30.0, 40.0, 20.0]
        and [k.get("bin") for k in a] == list("LLRRLL")
-       and [k.get("level") for k in a] == [1, 2, 1, 2, 2, 2]
+       and [k.get("level") for k in a] == [1, 2, 1, 2, 1, 2]
        and any("[" + LA + "左仓·第1次低位]" in x for x in rn.runlog.lines)
        and any("[" + RA + "右仓·第1次低位]" in x for x in rn.runlog.lines))
-report("S3 两仓都启用: 每个仓 第 1 次走低位点 → 第 2 次起走原点位(高位);"
-       "动作事件带仓与高度层(1 低/2 高),日志点明低位", _ok, f"B4 路点 {seq}")
+report("S3 两仓都启用: 每次到仓的第 1 轮走低位点、组内其余轮走原点位(高位);"
+       "再次到仓又从低位开始;动作事件带仓与高度层(1 低/2 高),日志点明低位",
+       _ok, f"B4 路点 {seq}")
+
+# 用户 12-11 的原话场景: 跑 8 轮,K=2 —— 第 3、4 轮右仓 低/高,第 7、8 轮又到右仓,同样 低/高
+lo, rn, trajs = mk_loop(mk_cfg(two=(True, True)))
+for cyc in range(8):
+    lo.cycles = cyc
+    lo.play_action("B4_place", reanchor=True)
+a = rn.runlog.of("action")
+report("S3b 跑 8 轮(K=2): 左仓 低/高 → 右仓 低/高 → 左仓 低/高 → 右仓 低/高"
+       "(第 7、8 轮再次到右仓照样分层)",
+       b4_of(trajs) == [40.0, 20.0, 50.0, 30.0, 40.0, 20.0, 50.0, 30.0]
+       and [k.get("bin") for k in a] == list("LLRRLLRR")
+       and [k.get("level") for k in a] == [1, 2, 1, 2, 1, 2, 1, 2],
+       f"B4 路点 {b4_of(trajs)}")
+lo, rn, trajs = mk_loop(mk_cfg(two=(True, True), k=3))
+for cyc in range(6):                         # 左×3 右×3
+    lo.cycles = cyc
+    lo.play_action("B4_place", reanchor=True)
+report("S3c K=3: 每组 3 轮 = 低 / 高 / 高(只有两种程度,组内第 3 轮起沿用高位)",
+       b4_of(trajs) == [40.0, 20.0, 20.0, 50.0, 30.0, 30.0], f"B4 路点 {b4_of(trajs)}")
+lo, rn, trajs = mk_loop(mk_cfg(two=(True, True), k=1))
+for cyc in range(4):                         # 左 右 左 右: 每次到仓只有一轮
+    lo.cycles = cyc
+    lo.play_action("B4_place", reanchor=True)
+report("S3d K=1: 每轮都换仓 = 每轮都是'到仓的第 1 轮',全走低位",
+       b4_of(trajs) == [40.0, 50.0, 40.0, 50.0], f"B4 路点 {b4_of(trajs)}")
 
 # ================= S4 关着 = 原行为 =================
 lo, rn, trajs = mk_loop(mk_cfg(two=(False, False)))
@@ -390,16 +416,15 @@ lo, rn, trajs = mk_loop(mk_cfg(two=(True, True), only="R"))
 for cyc in range(3):
     lo.cycles = cyc
     lo.play_action("B4_place", reanchor=True)
-report("S5 锁定只跑右仓: 右仓 低位 → 原点位 → 原点位(次数按仓各自累计)",
-       b4_of(trajs) == [50.0, 30.0, 30.0], f"B4 路点 {b4_of(trajs)}")
+report("S5 锁定只跑右仓(K=2): 低位 → 原点位 → 低位(每 K 轮算到一次仓)",
+       b4_of(trajs) == [50.0, 30.0, 50.0], f"B4 路点 {b4_of(trajs)}")
 
 # ================= S6 低位未示教 =================
 lo, rn, trajs = mk_loop(mk_cfg(two=(True, True), low=(0, 1)))
 msg = raises(lambda: lo.play_action("B4_place"))   # 左仓第 1 次: 低位是空的
-report("S6 勾了但低位未示教: 第 1 次就不动臂直接报错(不当空动作跳过、也不偷偷"
-       "改走高位),投放计数不加",
-       not trajs and "未示教" in msg and (LA + "左仓·第1次低位") in msg
-       and lo._bin_drops["L"] == 0, msg)
+report("S6 勾了但低位未示教: 到仓第 1 轮就不动臂直接报错(不当空动作跳过、也不偷偷"
+       "改走高位)",
+       not trajs and "未示教" in msg and (LA + "左仓·第1次低位") in msg, msg)
 
 # ================= S7 试跑显式层号 =================
 lo, rn, trajs = mk_loop(mk_cfg(two=(False, False)))
@@ -467,8 +492,9 @@ report("S8c 低位路点缺位姿: 定标当场报错并点明是哪一套(此�
 # ================= S9 臂占位(裁剪机构测试) =================
 lo, rn, trajs = mk_loop(mk_cfg(two=(True, True), low=(2, 1)),
                         cls=flow.SimArmLoop)
-lo.play_action("B4_place")                  # 左仓第 1 次: 低位 2 点
-lo.play_action("B4_place")                  # 左仓第 2 次: 原点位 1 点
+lo.play_action("B4_place")                  # 左仓: 到仓第 1 轮,低位 2 点
+lo.cycles = 1                               # 同一次到仓的第 2 轮
+lo.play_action("B4_place")                  # 左仓: 到仓第 2 轮,原点位 1 点
 pts = [(k.get("name"), k.get("seg_points")) for k in rn.runlog.of("move")]
 report("S9 臂占位: 占位预算按实际走的那一套路点数算(低位 2 点 → 原点位 1 点)",
        pts == [("B4_place", 2), ("B4_place", 1)], str(pts))

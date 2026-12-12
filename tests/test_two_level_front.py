@@ -25,6 +25,13 @@ APP_JS = Path(sys.argv[1]) if len(sys.argv) > 1 else WEB / "static" / "app.js"
 INDEX_HTML = Path(sys.argv[2]) if len(sys.argv) > 2 else WEB / "static" / "index.html"
 
 
+# 版本号只要不是"这次改 app.js 之前的旧值"即可 —— 不钉死具体名字(别的功能也会提版本号,
+# 钉死的话别人一提版本号这里就红);改了这个脚本覆盖到的 app.js 逻辑时,把当时的旧版本号
+# 加进集合,再提一个新的。
+STALE_JS = {"20261209-alerts", "20261210-twolevel", "20261210-twolevel2",
+                "20261210-linear", "20261210-straight", "20261211-avoidgate"}
+
+
 def find_node():
     c = [shutil.which("node")]
     for pat in ("~/.vscode-server/cli/servers/Stable-*/server/node",
@@ -364,7 +371,8 @@ const b4box = el => btns(el, 'add', 'L', false)[0].closest('div').parentNode.par
       const notes = ch.filter(n => txt(n).includes('分层放料'));
       assert.strictEqual(notes.length, 1);
       const t = txt(notes[0]);
-      assert(/左仓\s*—\s*第 1 次走『第 1 次\(低位\)』列的点,第 2 次起走高位的原点位/.test(t), t);
+      assert(/左仓\s*—\s*每次到仓的第 1 轮走『第 1 次\(低位\)』列的点,其余轮走高位的原点位/.test(t), t);
+      assert(t.includes('每次到仓从低位开始'), t);
       assert(/右仓\s*—\s*未启用\(每次都走高位原点位\)/.test(t), t);
       assert(ch.indexOf(notes[0]) < ch.findIndex(n => txt(n).includes('松爪')));
     });
@@ -380,7 +388,7 @@ const b4box = el => btns(el, 'add', 'L', false)[0].closest('div').parentNode.par
     const notes = after(cfg({ cutter: false, tr: true })).filter(n => txt(n).includes('分层放料'));
     assert.strictEqual(notes.length, 1);
     assert(/左仓\s*—\s*未启用\(每次都走高位原点位\)/.test(txt(notes[0])) &&
-           /右仓\s*—\s*第 1 次走『第 1 次\(低位\)』列的点/.test(txt(notes[0])), txt(notes[0]));
+           /右仓\s*—\s*每次到仓的第 1 轮走『第 1 次\(低位\)』列的点/.test(txt(notes[0])), txt(notes[0]));
   });
   await run('F5d 整页渲染: B4 块之后的下一个节点就是标注(两仓都勾)', async () => {
     const kids = render(cfg({ tl: true, tr: true })).children;
@@ -416,7 +424,7 @@ def main() -> int:
     # ---- 静态检查 ----
     ver = re.findall(r'src="/static/app\.js\?v=([^"]+)"', html)
     chk("H1 index.html 的 app.js 版本号已升(浏览器不拿旧 app.js 配新页面)",
-        ver == ["20261210-straight"], str(ver))
+        len(ver) == 1 and ver[0] not in STALE_JS, str(ver))
     chk("H2 index.html 双仓面板灰字提到 B4 分层放料",
         "分层放料" in html and "B3 在共享段之后分仓" in html)
     api_lines = []

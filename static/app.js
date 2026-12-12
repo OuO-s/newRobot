@@ -1208,6 +1208,7 @@ async function pkRefreshCfg() {
     const c = r.config || {};
     document.getElementById('pkRole').value = c.cam_role || 'left';
     document.getElementById('pkConf').value = c.conf ?? 0.5;
+    document.getElementById('pkAim').value = c.aim_mode || 'bbox';
     document.getElementById('pkMotion').value = c.motion_mode || 'corridor';
     document.getElementById('pkReturn').value = c.return_mode || 'safe';
     document.getElementById('pkPrecheck').checked = c.precheck_after_scan !== false;
@@ -1238,6 +1239,7 @@ document.getElementById('pkSaveCfg').addEventListener('click', async () => {
   const body = {
     cam_role: document.getElementById('pkRole').value,
     conf: +document.getElementById('pkConf').value,
+    aim_mode: document.getElementById('pkAim').value,
     motion_mode: document.getElementById('pkMotion').value,
     return_mode: document.getElementById('pkReturn').value,
     precheck_after_scan: document.getElementById('pkPrecheck').checked,
@@ -3057,13 +3059,13 @@ function flTwoLevelBlock(arm, name, a, cfg) {
   const bins = ((cfg.arms || {}).armright || {}).bins || {};
   const tl = bins.two_level, low = (a.bins || {}).low;
   if (!tl || !low) {
-    box.appendChild(flNote('📶 分层放料(同一个仓第 1 次走低位点,第 2 次起走高位的原点位;左右仓分别启停): 网页服务重启到新版后才可配置'));
+    box.appendChild(flNote('📶 分层放料(每次到仓的第 1 轮走低位点,其余轮走高位的原点位;左右仓分别启停): 网页服务重启到新版后才可配置'));
     return box;
   }
   const C = '#c9a0dc';
-  const tip = b => `勾上: 本次运行往${b === 'L' ? '⬅左仓' : '➡右仓'}的第 1 次投放走下面『` +
-    (b === 'L' ? '⬇ 左仓' : '⬇ 右仓') + '·第 1 次(低位)』列的点,第 2 次起走高位的原点位' +
-    '(第 3 次起同);每次启动重新从第 1 次算';
+  const tip = b => `勾上: 每次到${b === 'L' ? '⬅左仓' : '➡右仓'}的第 1 轮走下面『` +
+    (b === 'L' ? '⬇ 左仓' : '⬇ 右仓') + '·第 1 次(低位)』列的点,其余轮走高位的原点位' +
+    `(每 ${+bins.rounds_per || 2} 轮到一次仓;两次到仓之间把料取走)`;
   const bar = document.createElement('div');
   bar.className = 'row';
   bar.style.cssText = 'align-items:center;flex-wrap:wrap;gap:8px;';
@@ -3071,7 +3073,7 @@ function flTwoLevelBlock(arm, name, a, cfg) {
     `<b style="color:${C};">📶 分层放料</b>` +
     `<label title="${tip('L')}"><input type="checkbox" data-op="twolevel" data-bin="L"${tl.L ? ' checked' : ''} /> ⬅ 左仓</label>` +
     `<label title="${tip('R')}"><input type="checkbox" data-op="twolevel" data-bin="R"${tl.R ? ' checked' : ''} /> ➡ 右仓</label>` +
-    '<span class="muted">勾上的仓: 第 1 次走下面『第 1 次(低位)』列的点,第 2 次起走高位的原点位;' +
+    '<span class="muted">勾上的仓: 每次到仓的第 1 轮走下面『第 1 次(低位)』列的点,其余轮走高位的原点位;' +
     '勾选即保存,对下次启动生效</span>';
   box.appendChild(bar);
   const cols = document.createElement('div');
@@ -3326,9 +3328,9 @@ function flTwoLevelNote(r) {
   const rb = ((r.config.arms || {}).armright || {}).bins || {};
   const tl = rb.two_level || {};
   if (!rb.enabled || !(tl.L || tl.R)) return null;
-  const how = on => on ? '第 1 次走『第 1 次(低位)』列的点,第 2 次起走高位的原点位'
+  const how = on => on ? '每次到仓的第 1 轮走『第 1 次(低位)』列的点,其余轮走高位的原点位'
     : '未启用(每次都走高位原点位)';
-  return flAutoBox('#c9a0dc', '📶 分层放料(自动 · 每次启动从各仓的第 1 次算)', [
+  return flAutoBox('#c9a0dc', '📶 分层放料(自动 · 每次到仓从低位开始)', [
     ['⬅ 左仓', how(tl.L)], ['➡ 右仓', how(tl.R)]]);
 }
 

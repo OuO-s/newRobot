@@ -81,7 +81,8 @@ BIN_ACTIONS = ("B3_transfer", "B4_place", "B5_extra")
 # B4 分层放料(2026-12-10): 料仓里第 2 摞要放在第 1 摞上方 —— 同一个仓的 B4
 # 下降放料分两层: **原点位 = 高位**(左仓=waypoints,右仓=bins.tail;第 2 次起
 # 走它,也是不启用时的默认行为),**bins.low[仓] = 第 1 次(低位)**(启用后该仓
-# 第 1 次投放走它,第 3 次起沿用高位)。启用开关按仓:
+# 每次到仓(每 K 轮一组)的第 1 轮走它,组内其余轮走高位的原点位)。
+# 启用开关按仓:
 # arms.armright.bins.two_level = {"L": bool, "R": bool}(默认都关)。
 # 仅右臂 B4_place 支持;双仓投放(bins.enabled)没启用时不生效。
 TWO_LEVEL_ACTION = "B4_place"
@@ -171,7 +172,8 @@ DEFAULTS: dict = {
             # only(11-21): "auto"=按 K 交替 / "L"|"R"=锁定只跑该仓
             # (示教/验证单仓用,忽略 K)。
             # two_level(12-10): B4 分层放料,按仓启用 —— 该仓第 1 次投放走
-            # B4_place.bins.low[仓] 的低位点,第 2 次起走高位的原点位(=不启用
+            # B4_place.bins.low[仓] 的低位点(每次到仓/每 K 轮一组的第 1 轮),
+            # 其余轮走高位的原点位(=不启用
             # 时的默认行为)。老方案文件不带此键=关。
             "bins": {
                 "enabled": False,
@@ -1102,10 +1104,10 @@ def readiness(cfg: dict | None = None, only: str | None = None) -> dict:
                     "或取消该仓的分层放料")
             else:
                 warnings.append(
-                    f"B4 分层放料已启用({bname}): 本次运行该仓第 1 次投放走"
-                    "『第 1 次(低位)』点,第 2 次起走高位的原点位(第 3 次起"
-                    "同);每次启动重新从第 1 次算 —— 启动前确认仓内是空的,"
-                    "或先把仓里的料清掉")
+                    f"B4 分层放料已启用({bname}): 每次到该仓(每 "
+                    f"{int(rb.get('rounds_per', 2) or 2)} 轮一次)的第 1 轮走"
+                    "『第 1 次(低位)』点,其余轮走高位的原点位 —— 两次到仓"
+                    "之间要把料取走(每次到仓前仓里应是空的)")
     # —— 路点级"中点"标记的完整性提示(有标记才查) ——
     for arm, name, want in (("armleft", "A2_place", want_l),
                             ("armright", "B2_pick", want_r)):

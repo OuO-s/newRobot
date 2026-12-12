@@ -212,21 +212,42 @@ def bag_upside_down(row: dict, min_dev_deg: float = UPRIGHT_MIN_DEV_DEG):
         return None
 
 
+# 框中心处实测深度的可信带(相对袋顶面的平均深度 face["z_mm"]): 中心处可能
+# 略高于整面均值(鼓包顶),更深则可能是斜下去的顶面(最多 ~35mm);再深就是
+# 下一层/邻袋(层距实测 ≥45mm),不信
+BBOX_Z_ABOVE_MM = 20.0
+BBOX_Z_BELOW_MM = 40.0
+BBOX_Z_RADIUS = 6           # 框中心取中值深度的小窗口半径(px)
+
+
 def bag_points(detections, T_base_ee, T_ee_cam, session,
-               ghost_min_z_mm=200.0):
+               ghost_min_z_mm=200.0, aim_mode="bbox"):
     """detections(:7100 原始) → 每袋 {p_cam 隐含, p_base, z_mm, ...}。
 
-    取点: 框内最近深度面的 **3D 点云质心**(box_face_points)优先 ——
-    框质心像素横移是场景相关误差的主项(两次校正残差 X 分量差 8.2mm,
-    Y/Z 稳定),整面点云质心直接给"真实面中心"。失败退质心圆中值
-    (pixel_to_3d, r=14);再退检测框中值(box_depth_3d);再失败/
+    取点方式 aim_mode(pick 配置,默认 bbox):
+      **bbox**(2026-12-12,用户口径): 平面位置 = **画出来的检测框中心像素**,
+      深度只用来定高度 —— 取框中心小窗口的实测中值深度,不在可信带内
+      (中心落在反光空洞/邻袋/下层)就退袋顶面(最近深度面)的平均深度。
+      理由: 充气袋顶面是鼓的/歪的,"最近深度圈的质心"会跟着鼓包偏 ——
+      12-12 实拍 L1-6 只有 62% 像素入带,算出的袋心比正下方那层靠机械臂
+      17mm(下面行吸取整体"往下");袋子会有倾斜但一般不大,框中心不受
+      鼓包影响,平面位置更准。
+      face3d: 框内**袋顶面整面**的 3D 点云质心(box_face_points,选带
+      峰上 12mm/峰下 35mm —— 2026-12-12 同日放宽,此前只有峰 ±12mm,
+      正是鼓包带偏质心的原因)。2026-10-22 启用深度质心是因为当时像素质心
+      两次校正的 X 残差跳了 8.2mm;12-12 按用户口径默认回到"框中心 + 深度",
+      整面质心留作可切换的备选。
+    两种都拿不到点(深度面覆盖不足等)→ 退关键点质心圆中值
+    (pixel_to_3d, r=14)→ 检测框中值(box_depth_3d)→ 深度无效/
     近距鬼影(z<ghost_min_z)拒收。
+    行内 aim 记本次用的是哪种: bbox_center / bbox_center_facez / face3d。
     """
     rows, rejected = [], []
     for i, det in enumerate(detections, 1):
         cen = det.get("centroid")
+        box = det.get("box") or []
         p_cam = None
-        face = session.box_face_points(det.get("box") or [])
+        face = session.box_face_points(box)
         row = {"index": i, "cls": det.get("cls"), "conf": det.get("conf"),
                "centroid": cen,
                "action": det.get("action"),
@@ -236,13 +257,29 @@ def bag_points(detections, T_base_ee, T_ee_cam, session,
                "head_dev_deg": det.get("head_dev_deg"),
                "head_up": det.get("head_up")}
         if face is not None:
-            p_cam = face["p_cam"]
             row["face_frac"] = face["frac"]
-            row["aim"] = "face3d"
+            fz = float(face["z_mm"])
+            if aim_mode == "bbox" and len(box) == 4:
+                uc, vc = (box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0
+                pc = session.pixel_to_3d(uc, vc, radius=BBOX_Z_RADIUS)
+                zc = float(pc[2]) * 1000.0 if pc is not None else None
+                if zc is not None and (fz - BBOX_Z_ABOVE_MM <= zc
+                                       <= fz + BBOX_Z_BELOW_MM):
+                    p_cam = np.asarray(pc, dtype=np.float64)
+                    row["aim"] = "bbox_center"
+                    row["aim_dz_mm"] = round(zc - fz, 1)
+                else:
+                    pa = session.pixel_at_depth(uc, vc, fz / 1000.0)
+                    if pa is not None:
+                        p_cam = np.asarray(pa, dtype=np.float64)
+                        row["aim"] = "bbox_center_facez"
+            if p_cam is None:
+                p_cam = face["p_cam"]
+                row["aim"] = "face3d"
         elif cen:
             p_cam = session.pixel_to_3d(cen[0], cen[1], radius=14)
             if p_cam is None:
-                p_cam = session.box_depth_3d(det.get("box") or [])
+                p_cam = session.box_depth_3d(box)
         if p_cam is None:
             row["reason"] = "深度无效"
             rejected.append(row)
@@ -396,7 +433,8 @@ def scan_once(robot: TianlianRobot, provider: DepthProvider, cfg: dict,
     dets = payload.get("detections") or []
     say(f"检测 {len(dets)} 个目标({payload.get('latency_ms')}ms)")
     rows, rejected = bag_points(dets, T_base_ee, T_ee_cam, session,
-                                ghost_min_z_mm=cfg["ghost_min_z_mm"])
+                                ghost_min_z_mm=cfg["ghost_min_z_mm"],
+                                aim_mode=cfg.get("aim_mode", "bbox"))
     for rj in rejected:
         say(f"拒收 #{rj['index']}({rj['cls']}): {rj['reason']}")
     if not rows:

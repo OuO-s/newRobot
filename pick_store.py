@@ -31,6 +31,10 @@ DEFAULTS: dict = {
     "arm": "armleft",
     "cam_role": "left",
     "conf": 0.5,
+    "aim_mode": "bbox",          # 袋心取点方式(2026-12-12): bbox=画出来的检测框
+                                 # 中心定平面位置 + 深度定高度(充气袋顶面鼓/歪,
+                                 # 深度质心会跟着鼓包偏); face3d=框内袋顶面整面
+                                 # 的 3D 点云质心(备选)
     "hover_mm": 6.0,             # 终点 = 袋面 + hover
     "motion_mode": "direct",     # direct=扫描位→袋心一段直线 / corridor=分段走廊
     "return_mode": "safe",       # safe=吸完沿下探来路原路返回 / none=吸完不动
@@ -145,6 +149,8 @@ def update_config(patch: dict) -> dict:
             raise ValueError("cam_role 只能是 left/head/right")
         if k == "motion_mode" and v not in ("direct", "corridor"):
             raise ValueError("motion_mode 只能是 direct/corridor")
+        if k == "aim_mode" and v not in ("bbox", "face3d"):
+            raise ValueError("aim_mode 只能是 bbox/face3d")
         if k == "return_mode" and v not in ("none", "safe"):
             raise ValueError("return_mode 只能是 none/safe")
         if k == "precheck_after_scan":

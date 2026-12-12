@@ -1,7 +1,8 @@
 {
   "arm": "armleft",
   "cam_role": "left",
-  "conf": 0.5,
+  "conf": 0.7,
+  "aim_mode": "bbox",
   "hover_mm": 6.0,
   "motion_mode": "direct",
   "return_mode": "safe",
@@ -35,12 +36,12 @@
   "cruise_clearance_mm": 40.0,
   "press_mm": 10.0,
   "max_press_mm": 10.0,
-  "lift_mm": 56.0,
+  "lift_mm": 57.0,
   "plan_speed_cap": 90,
   "hold_s": 0.5,
   "ghost_min_z_mm": 200.0,
   "layer_mm": 25.0,
-  "bags_per_layer": 12,
+  "bags_per_layer": 10,
   "max_horiz_m": 0.8,
   "max_dz_m": 0.35,
   "xy_res_tol_mm": 8.0,
@@ -54,9 +55,9 @@
     "gripper_velocity": 500
   },
   "residual_mm": [
-    1.64,
-    89.62,
-    0.0
+    -8.27,
+    89.86,
+    -2.0
   ],
   "per_bag_residual_mm": {},
   "scan_pose": {
@@ -88,12 +89,12 @@
   "align": {
     "rpy_deg": [
       90.63,
-      -11.28,
-      -1.32
+      -11.26,
+      -1.35
     ],
-    "z_ref_m": 0.5549,
+    "z_ref_m": 0.4925,
     "bag_order": 1,
     "per_bag_only": false,
-    "created": "2026-11-11 14:39:00"
+    "created": "2026-12-12 10:58:06"
   }
 }

@@ -405,6 +405,13 @@
             </select>
           </label>
           <label>置信度 <input id="pkConf" type="number" min="0.05" max="0.9" step="0.05" value="0.5" size="4" /></label>
+          <label title="袋心怎么取: 框中心=画出来的检测框中心定平面位置,深度只用来定高度(充气袋顶面鼓/歪时,深度质心会跟着鼓包偏,12-12 起默认);深度面质心=框内袋顶面整面的深度质心(备选)。本页与流水线共用">
+            取点
+            <select id="pkAim">
+              <option value="bbox">框中心</option>
+              <option value="face3d">深度面质心</option>
+            </select>
+          </label>
           <label>路径
             <select id="pkMotion">
               <option value="direct">一段直达</option>
@@ -818,8 +825,8 @@
           <button id="flBinsSave" class="primary">💾保存</button>
           <span class="muted">B3 在共享段之后分仓(默认点3=料仓上方);B4/B5 整段分仓;
             右仓列空=该动作两仓走同一路线。改完对下次启动生效。<br>
-            B4 另有『分层放料』: 原点位就是高位(默认);勾选后该仓第 1 次投放改走单独示教的低位点,
-            左右仓分别启用(见 B4 动作块内)。</span>
+            B4 另有『分层放料』: 原点位就是高位(默认);勾选后每次到该仓(每仓轮数 K 为一组)的第 1 轮改走单独示教的低位点,
+            其余轮走高位的原点位,左右仓分别启用(见 B4 动作块内)。</span>
         </div>
         <div id="flActsRight"></div>
         <p class="muted" style="margin:6px 0 0;">动作之间想插夹爪操作(开合到目标值再等一会)→ 用下方
@@ -1176,6 +1183,6 @@
   </main>
 
   <div id="toast" class="toast"></div>
-  <script src="/static/app.js?v=20261211-avoidgate"></script>
+  <script src="/static/app.js?v=20261212-aimbbox"></script>
 </body>
 </html>

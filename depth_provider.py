@@ -397,6 +397,22 @@ class DepthSession:
                          (v - intr["ppy"]) * z / intr["fy"], z],
                         dtype=np.float64)
 
+    def pixel_at_depth(self, u: float, v: float, z_m: float):
+        """给定像素 + 深度(米)反投影成相机系点(不读深度图,纯内参换算)。
+        给"检测框中心 + 袋顶面深度"的取点方式用(2026-12-12);内参未就绪
+        或深度不合理返回 None。像素坐标取整口径与 pixel_to_3d 一致。"""
+        with self._lock:
+            intr = self._intr
+        if intr is None:
+            return None
+        z = float(z_m)
+        if not (0.1 < z < 3.0):
+            return None
+        u, v = int(round(u)), int(round(v))
+        return np.array([(u - intr["ppx"]) * z / intr["fx"],
+                         (v - intr["ppy"]) * z / intr["fy"], z],
+                        dtype=np.float64)
+
     def box_depth_3d(self, box_xyxy, min_px: int = 30):
         """检测框区域中值深度反投影(质心像素)。pixel_to_3d 失败时的兜底。"""
         with self._lock:
@@ -422,8 +438,8 @@ class DepthSession:
                         dtype=np.float64)
 
     def box_face_points(self, box_xyxy, shrink=0.12, tol_mm=12.0,
-                        min_frac=0.35, min_px=40):
-        """检测框内**最近深度面**的 3D 点云质心(相机系,米)。
+                        min_frac=0.35, min_px=40, tol_down_mm=35.0):
+        """检测框内**袋顶面**的 3D 点云质心(相机系,米)。
 
         为什么不用框质心像素+圆中值(pixel_to_3d):横向框质心 ≠ 真实
         可抓中心 —— 袋子歪斜/正反面外观不同/框吃进邻摞都会把质心横移。
@@ -433,10 +449,19 @@ class DepthSession:
         深度。取袋正面整个点云的 3D 质心,横向错位天然被消掉,深度也
         从 r=14 小圆升级成整面。
         做法:框内缩 shrink → 深度直方图(10mm 桶)取**最近强峰**(袋
-        正面,≥max(15% 像素,30px) 的最低深度桶)→ 峰 ±tol_mm 内像素
-        全部反投影 → 3D 质心。覆盖不足(遮挡/出框)返回 None,上层退
-        回旧链路。→ {"p_cam", "z_mm", "n_pts", "frac"} 或 None。
-        """
+        正面,≥max(15% 像素,30px) 的最低深度桶)→ 峰以上 tol_mm、
+        峰以下 tol_down_mm 内像素全部反投影 → 3D 质心。覆盖不足
+        (遮挡/出框)返回 None,上层退回旧链路。
+        → {"p_cam", "z_mm", "n_pts", "frac"} 或 None。
+
+        选取范围为什么不对称(2026-12-12):充气袋顶面是鼓的、歪的,原先
+        只取"峰 ±12mm"= 只有最高那一圈入选,哪边高质心就偏向哪边。整箱
+        实测 L1-6(靠机械臂那侧高)入选占比 0.62,袋心比袋子真实中心靠
+        机械臂 20.4mm(画面上低 28px)→ 吸嘴落在袋子靠机械臂那半边;
+        同一箱里顶面平的袋(占比 1.0)只偏 ~5mm。峰是袋顶最高点,袋自己
+        的顶面只会在峰**以下**,所以向下放宽到 tol_down_mm 把整面收进来;
+        上一层袋与下一层袋顶面相距实测 ≈47~52mm,35mm 收不进下一层。
+        顶面平的袋结果与原来逐位一致(全部像素本来就在 ±12mm 内)。"""
         with self._lock:
             d, intr = self._depth, self._intr
             fresh = d is not None and time.time() - self._depth_ts <= 3.0
@@ -461,13 +486,16 @@ class DepthSession:
         if strong.size == 0:
             return None
         z_pk = (edges[strong[0]] + edges[strong[0] + 1]) / 2.0    # mm
-        frac = float((np.abs(vv - z_pk) <= tol_mm).sum()) / float(vv.size)
-        if frac < min_frac or float((np.abs(vv - z_pk) <= tol_mm).sum()) < min_px:
+        # 不对称带: 峰以上 tol_mm(峰桶中心到桶顶 ≤5mm,留余量),峰以下
+        # tol_down_mm(袋自己的歪/鼓顶面都在峰以下)
+        in_band = ((vv >= z_pk - tol_mm) & (vv <= z_pk + tol_down_mm))
+        frac = float(in_band.sum()) / float(vv.size)
+        if frac < min_frac or int(in_band.sum()) < min_px:
             return None
         # 框内逐像素反投影(只算选中簇),质心即面中心
         ys, xs = np.nonzero(mask)
         zs = vals[ys, xs]
-        keep = np.abs(zs - z_pk) <= tol_mm
+        keep = (zs >= z_pk - tol_mm) & (zs <= z_pk + tol_down_mm)
         xs, ys, zs = xs[keep], ys[keep], zs[keep] / 1000.0
         p_cam = np.array([
             float(np.mean((xs + x1 + 0.5 - intr["ppx"]) * zs / intr["fx"])),

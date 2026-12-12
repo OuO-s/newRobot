@@ -116,14 +116,18 @@
 
   - B4 分层放料(2026-12-10;右臂双仓投放的延伸): 料仓里第 2 摞要放在第 1 摞
     上方,同一个仓的 B4 下降放料分两层 —— **原点位=高位**(左仓=B4.waypoints,
-    右仓=B4.bins.tail;第 2 次起走它,也是不启用时的默认行为),『第 1 次(低位)』
-    路点(B4_place.bins.low[仓],网页 B4 动作块里每仓一列单独示教/试跑)只在启用
-    后该仓的第 1 次投放走;第 3 次起沿用高位(料只往上摞)。左右仓各自启用
-    (arms.armright.bins.two_level.L/R,默认关=原行为),双仓投放没启用时不生效。
-    "第几次"= 本次运行里该仓 B4 回放成功的次数(_bin_drops),每次启动从 0 算 ——
-    与轮次/切仓同口径,所以 K=2 + 轮次 4 就是 左低→左高→右低→右高。低位未
-    示教就启用 → 就绪清单拦住启动(运行到那一步才停的话料在爪里);启动PBVS
-    定标时勾了的仓低位路点一并重解。
+    右仓=B4.bins.tail;也是不启用时的默认行为),『第 1 次(低位)』路点
+    (B4_place.bins.low[仓],网页 B4 动作块里每仓一列单独示教/试跑)在启用后
+    **每次到该仓的第 1 轮**走。左右仓各自启用(arms.armright.bins.two_level.
+    L/R,默认关=原行为),双仓投放没启用时不生效。
+    "到仓"按每仓轮数 K 分组,与切仓用同一个 K、同一套轮次序号(_drop_level):
+    每 K 轮到一次仓,组的第 1 轮走低位、其余轮走高位原点位 —— K=2 时
+    第 1、2 轮左仓,第 3、4 轮右仓,第 5、6 轮左仓,第 7、8 轮又到右仓,
+    每一组的第 1 轮都是低位(2026-12-11 用户: 每次到仓都要分层 —— 两次到仓
+    之间料会被取走;此前按"本次运行里该仓累计次数"算,第 2 次到仓就不再走
+    低位,是错的)。仓选择锁定单仓时同样每 K 轮算到一次仓。低位未示教就
+    启用 → 就绪清单拦住启动(运行到那一步才停的话料在爪里);启动PBVS 定标
+    时勾了的仓低位路点一并重解。
 
   - 直线到达(actions.<动作>.linear,2026-12-10;默认关): 开了的动作不走关节
     插值,各路点按示教位姿走笛卡尔直线(_traj_linear → move_target,与吸取的
@@ -674,10 +678,6 @@ class ArmLoop:
         self.single_shot = False
         # 轮次(start(rounds=N)): 该臂跑满 N 个循环后自动停;None=连续
         self.max_cycles = None
-        # B4 分层放料(2026-12-10): 本次运行各仓已投放次数(B4_place 回放成功
-        # 即 +1)—— 同一仓第 1 次走『第 1 次(低位)』路点,第 2 次起走高位
-        # 的原点位,见 _drop_level。每次启动从 0 算(与轮次/切仓同口径)。
-        self._bin_drops: dict = {"L": 0, "R": 0}
 
     # ------------------------------------------------------------ 基础
     def say(self, msg: str):
@@ -820,17 +820,33 @@ class ArmLoop:
               .get("two_level") or {})
         return bool(tl.get(bin))
 
+    def _group_k(self) -> int:
+        """每仓轮数 K(arms.armright.bins.rounds_per,至少 1): 切仓(_cur_bin)与
+        "每次到仓"(_drop_level)共用同一个 K、同一套轮次序号。"""
+        bcfg = self.runner.cfg["arms"].get("armright", {}).get("bins") or {}
+        try:
+            return max(1, int(bcfg.get("rounds_per", 2) or 2))
+        except (TypeError, ValueError):
+            return 2
+
     def _drop_level(self, bin: str) -> int:
-        """本仓这一次投放该走哪一层(高度层号): 1=『第 1 次(低位)』路点 /
-        2=高位=原点位。开关没开 → 恒 2(原行为)。开着: 该仓本次运行还没投放
-        过 → 1,之后都是 2(第 3 次起沿用高位 —— 料只往上摞,不会走回低位)。"""
-        if self._two_level_on(bin) and self._bin_drops.get(bin, 0) < 1:
-            return 1
-        return 2
+        """本仓这一轮投放该走哪一层(高度层号): 1=『第 1 次(低位)』路点 /
+        2=高位=原点位。开关没开 → 恒 2(原行为)。
+        开着: **每次到仓**的第 1 轮走 1,同一组里其余轮走 2 —— 到仓按每仓
+        轮数 K 分组(与切仓同一个 K、同一个轮次序号 self.cycles,本轮开始时
+        已完成的循环数): cycles % K == 0 即这一组的第一轮。K=2 + 轮次 8 就是
+        第 1、2 轮左仓 低/高,第 3、4 轮右仓 低/高,第 5、6 轮左仓 低/高,
+        第 7、8 轮右仓 低/高(2026-12-11 用户: 每次到仓都要分层,两次到仓之间
+        料会被取走 —— 不再按本次运行累计次数算)。仓选择锁定单仓时同样
+        每 K 轮算到一次仓。"""
+        if not self._two_level_on(bin):
+            return 2
+        return 1 if self.cycles % self._group_k() == 0 else 2
 
     def _play_level(self, name: str, bin: str, level) -> int:
         """play_action 的层号(高度层号): 只有 B4_place 分层,其它动作恒 2(=原
-        点位);level 缺省(None)时按本仓已投放次数现算(流水线循环),试跑显式
+        点位);level 缺省(None)时按轮次序号现算(每次到仓的第 1 轮低位,见
+        _drop_level;流水线循环),试跑显式
         指定 1(低位)/2(高位)。"""
         if name != flow_store.TWO_LEVEL_ACTION:
             return 2
@@ -887,15 +903,17 @@ class ArmLoop:
 
         level(分层放料,2026-12-10;高度层号,仅 B4_place 分层,其它动作忽略): 该
         仓这次投放走哪一层 —— 1=『第 1 次(低位)』路点(B4_place.bins.low[仓])/
-        2=高位=原点位(即上面的 bin 路线)。缺省 None=按本仓本次运行已投放次数
-        现算(_drop_level): 该仓启用时第 1 次 1、第 2 次起 2;没启用恒 2(=原
+        2=高位=原点位(即上面的 bin 路线)。缺省 None=按轮次序号
+        现算(_drop_level): 该仓启用时每次到仓(每 K 轮一组)的第 1 轮 1、组内
+        其余轮 2;没启用恒 2(=原
         行为)。低位路点为空不按"空动作跳过"处理而是报错 —— 这次本该走低位,
         跳过等于料带着进了下一动作(正常启动已被就绪清单拦住,这里兜底)。
         """
         meta = flow_store.ACTIONS_META[self.arm][name]
         act = self.runner.cfg["arms"][self.arm]["actions"][name]
         bin = bin or self._cur_bin(name)
-        # 分层放料: 层号缺省按本仓已投放次数现算(_play_level→_drop_level),
+        # 分层放料: 层号缺省按轮次序号现算(每次到仓的第 1 轮低位,
+        # _play_level→_drop_level),
         # 试跑可显式指定;其它动作恒 2(=原点位)
         level = self._play_level(name, bin, level)
         low = level == 1
@@ -1097,9 +1115,6 @@ class ArmLoop:
             last = (wps[-1].get("end_pose") or {}).get("position")
             self._taught_end_pos = [float(v) for v in last] if last else None
             self._gate_offset = None             # 消费掉,不串到下一周期
-            if name == flow_store.TWO_LEVEL_ACTION:
-                # 放料成功 = 本仓一次投放: 分层放料据此算该仓下一次是第几次
-                self._bin_drops[bin] = self._bin_drops.get(bin, 0) + 1
             rec.update(status="ok", duration_s=round(time.monotonic() - m0, 3),
                        t_end=flow_runlog.iso(), pose_end=self._pose_snap())
             self.say(f"{name}: {tag}完成 {rec['duration_s']}s"
@@ -3576,7 +3591,8 @@ class ArmLoop:
             # 分层放料(2026-12-10): 同一仓启用了分层的,第 1 次改走『第 1 次(低位)』
             # 路点(B4_place.bins.low[仓],按仓开关 arms.armright.bins.two_level;
             #  没开的仓每次都走原点位=高位=原行为)。层号在 play_action 里按本仓本次
-            #  运行已投放次数现算(_drop_level),这里不用传;之后 B4 后的松爪、
+            #  轮次序号现算(每次到仓的第 1 轮低位,_drop_level),这里不用传;
+            #  之后 B4 后的松爪、
             #  B5 退出、轮次/切仓都不变。
             self.play_action("B4_place", reanchor=True)       # 闸门Δ传导
             self.post_grip("B4_place")

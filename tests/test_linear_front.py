@@ -18,7 +18,9 @@ from pathlib import Path
 WEB = Path(__file__).resolve().parents[1]
 APP_JS = Path(sys.argv[1]) if len(sys.argv) > 1 else WEB / "static" / "app.js"
 INDEX_HTML = Path(sys.argv[2]) if len(sys.argv) > 2 else WEB / "static" / "index.html"
-VERSION = "20261210-straight"
+# 版本号只要不是"这次改 app.js 之前的旧值"即可(不钉死具体名字,别的功能也会提版本号)
+STALE_JS = {"20261209-alerts", "20261210-twolevel", "20261210-twolevel2",
+                "20261210-linear", "20261210-straight", "20261211-avoidgate"}
 
 
 def find_node():
@@ -164,7 +166,8 @@ def main() -> int:
         return bool(ok)
 
     ver = re.findall(r'src="/static/app\.js\?v=([^"]+)"', html)
-    chk("H1 index.html 的 app.js 版本号已升", ver == [VERSION], str(ver))
+    chk("H1 index.html 的 app.js 版本号已升", len(ver) == 1 and ver[0] not in STALE_JS,
+        str(ver))
     api_lines = [line for line in js.splitlines()
                  if re.match(r"\s+((?:%s|flLinear)):\s+.*,$" % "|".join(_tlf.API_NAMES), line)]
     chk("H2 app.js API 表有 flLinear(POST /api/flow/action/linear)",
