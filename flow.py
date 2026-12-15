@@ -490,13 +490,33 @@ class FlowCameras:
     def __init__(self):
         self._sessions: dict[str, DepthSession] = {}
         self._lock = threading.Lock()
+        # 按角色分锁(2026-12-14): 左相机后台预热深度(1.5~4.7s)期间,
+        # 右臂启动PBVS 调 get("right") 不被左相机堵住; 同角色并发
+        # (后台预热 + 首次扫描)仍在同一把锁上串行并复用同一会话。
+        self._role_locks: dict[str, threading.Lock] = {}
+        # 关闭代数: shutdown() 递增,防止停线时正在 start() 的后台预热
+        # 返回后把会话塞回池里造成深度租约泄漏。
+        self._gen = 0
+
+    def _lock_of(self, role: str) -> threading.Lock:
+        with self._lock:
+            lk = self._role_locks.get(role)
+            if lk is None:
+                lk = threading.Lock()
+                self._role_locks[role] = lk
+            return lk
 
     def get(self, role: str, need_depth: bool = False) -> DepthSession:
-        with self._lock:
-            s = self._sessions.get(role)
+        with self._lock_of(role):
+            with self._lock:
+                s = self._sessions.get(role)
+                gen = self._gen
             if s is not None and s.is_running:
                 if need_depth and not s._lease_ok:   # 彩色会话升级为深度会话
                     s.stop()
+                    with self._lock:
+                        if self._sessions.get(role) is s:
+                            self._sessions.pop(role, None)
                     s = None
                 elif not s.alive or s.color_age_s > 5.0:
                     # hub 重启相机后本进程订阅偶发掉匹配、或 spin 线程死于
@@ -507,23 +527,39 @@ class FlowCameras:
                         s.stop()
                     except Exception:                 # noqa: BLE001
                         pass
+                    with self._lock:
+                        if self._sessions.get(role) is s:
+                            self._sessions.pop(role, None)
                     s = None
                 else:
                     return s
             ensure_ros_env()
             s = DepthSession(role, client_prefix="webapp_flow_")
             s.start(need_depth=need_depth)       # 失败抛 DepthError
-            self._sessions[role] = s
-            return s
-
-    def shutdown(self):
-        with self._lock:
-            for s in self._sessions.values():
+            with self._lock:
+                if self._gen != gen:
+                    stale = True
+                else:
+                    self._sessions[role] = s
+                    stale = False
+            if stale:
                 try:
                     s.stop()
                 except Exception:                     # noqa: BLE001
                     pass
+                raise DepthError("相机会话已被关闭")
+            return s
+
+    def shutdown(self):
+        with self._lock:
+            self._gen += 1
+            sessions = list(self._sessions.values())
             self._sessions.clear()
+        for s in sessions:
+            try:
+                s.stop()
+            except Exception:                         # noqa: BLE001
+                pass
 
     # scan_once 需要的 provider 形状(start_session/session)
     def as_pick_provider(self, role: str):
@@ -535,7 +571,8 @@ class FlowCameras:
 
             @property
             def session(self):
-                return outer._sessions.get(role)
+                with outer._lock:
+                    return outer._sessions.get(role)
         return _Adapter()
 
 
@@ -3959,6 +3996,7 @@ class FlowRunner:
         self._step_confirmed = threading.Event()
         self.arms: dict[str, ArmLoop] = {}
         self.pick_adapter = None
+        self._warmup_thread: threading.Thread | None = None
         self.cfg: dict = {}
         self.cutter: CutterFlow | None = None   # 裁剪方案启用时构建
         # 轮次口径(2026-11-12,流水线3): 一整轮 = 左臂吸放两摞 + 右臂夹完
@@ -4382,19 +4420,25 @@ class FlowRunner:
             loop.single_shot = only_arm is not None
             # 单臂测试也吃轮次:填 N=跑 N 循环,留空/0=保持 1 循环旧语义
             loop.max_cycles = (self.rounds or 1) if only_arm else self.rounds
-        # 预热相机: 左臂扫描路(带深度)在 start 时就要用,提前把租约拿到;
-        # 右臂单测用不到左深度,只热右相机彩色(免深度租约)。
-        # 裁剪机构测试不碰相机: 视觉吸取是占位,用不到取帧适配器;也不取
-        # 深度租约(物料检测页照常可用)
+        # 预热相机:
+        #   - 裁剪机构测试: 不碰相机(视觉吸取占位,不抢深度租约)
+        #   - 右臂单测: 只热右相机彩色(免深度租约)
+        #   - 左臂单测: 无右臂可并行,同步预热左深度(相机故障立即 503 拦下)
+        #   - 双臂运行(2026-12-14): 左相机深度预热(1.5~4.7s)放到后台线程,
+        #     与右臂启动PBVS 并行; FlowCameras 按角色分锁不堵右相机,左臂
+        #     若比预热更早扫描会在同一角色锁上等待并复用同一会话。
+        cam_warmup_role: str | None = None
         if self.arm_sim:
             self.pick_adapter = None
         else:
-            self.pick_adapter = self.cameras.as_pick_provider("left")
+            role = pick_store.load_config().get("cam_role", "left")
+            self.pick_adapter = self.cameras.as_pick_provider(role)
             if only_arm == "armright":
                 self.cameras.get(cfg["arms"]["armright"]["cam_role"])
-            else:
-                role = pick_store.load_config().get("cam_role", "left")
+            elif only_arm == "armleft":
                 self.cameras.get(role, need_depth=True)
+            else:
+                cam_warmup_role = role
         self._running = True
         self.note(f"流水线启动(mode={cfg['gate']['mode']}"
                   f"{', 单步确认' if step_mode else ''}"
@@ -4411,6 +4455,8 @@ class FlowRunner:
             for w in self._sim_warnings:
                 self.note("⚠ " + w)
         self._log_start(cfg, only_arm, step_mode)
+        if cam_warmup_role is not None:
+            self._start_cam_warmup(cam_warmup_role)
         for arm in wanted:
             t = threading.Thread(target=self.arms[arm].run, daemon=True,
                                  name=f"flow-{arm}")
@@ -4424,6 +4470,33 @@ class FlowRunner:
                 "rounds": self.rounds,
                 "arm_sim": self.arm_sim, "valve_real": self.valve_real,
                 "timing": flow_runlog.timing_brief(self.timing)}
+
+    def _start_cam_warmup(self, role: str):
+        """后台预热左相机深度会话(与右臂启动PBVS 并行, 省 1.5~4.7s 同步阻塞)。"""
+        def _run():
+            if self.abort_event.is_set() or not self._running:
+                return
+            t0 = time.monotonic()
+            try:
+                self.cameras.get(role, need_depth=True)
+            except Exception as e:                     # noqa: BLE001
+                if self.abort_event.is_set() or not self._running:
+                    return
+                self.note(f"⚠ 左相机({role})后台预热失败({e}) —— "
+                          "首次扫描时再重试")
+                self.runlog.event("cam_warmup", "armleft", role=role,
+                                  ok=False, err=str(e),
+                                  duration_s=round(time.monotonic() - t0, 3))
+                return
+            dt = round(time.monotonic() - t0, 3)
+            if self.abort_event.is_set() or not self._running:
+                return
+            self.note(f"左相机({role})后台预热完成({dt:.2f}s,与右臂校准并行)")
+            self.runlog.event("cam_warmup", "armleft", role=role,
+                              ok=True, duration_s=dt)
+        t = threading.Thread(target=_run, daemon=True, name="flow-cam-warmup")
+        t.start()
+        self._warmup_thread = t
 
     def _log_start(self, cfg: dict, only_arm, step_mode: bool):
         """启动配置快照进运行日志(节拍测算要知道当时跑的是什么)。"""

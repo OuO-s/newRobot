@@ -33,6 +33,7 @@ import numpy as np
 # 相机叫 "center",话题却叫 camera_head —— UI 的 head 标签对应位 2。
 LEASE_BIT = {"left": 1, "head": 2, "center": 2, "right": 4}
 ROLES = ("left", "head", "right")
+_RCLPY_INIT_LOCK = threading.Lock()
 
 
 class DepthError(Exception):
@@ -138,8 +139,9 @@ class DepthSession:
             raise DepthError(f"fd_msgs 不可用(需 source /opt/ros/humble 与 "
                              f"fd_ws 环境): {e}")
 
-        if not rclpy.ok():
-            rclpy.init()
+        with _RCLPY_INIT_LOCK:
+            if not rclpy.ok():
+                rclpy.init()
         self._rclpy = rclpy
         node = Node(f"webapp_depth_{self.role}")
         self._node = node
