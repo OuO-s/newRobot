@@ -89,6 +89,23 @@ _FLOW = FlowRunner()
 # 新建一次性的 FlowRunner(如单动作试跑),入口不能跟着"谁最后构造谁接管"
 # (2026-12-10 事故: 试跑把入口顶掉,横幅「继续」点了不放行)。
 alert_center.ALERTS.register_resumer("flow", _FLOW._resume_from_alert)
+
+
+def _yield_flow_depth_lease(role: str):
+    """物料检测页要建深度会话前的让位(挂在 _PICK_PROVIDER.before_start 上)。
+    流水线停线后,吸取相机的深度会话连同租约留在 _FLOW.cameras 里(下次启动
+    免得 hub 再重启相机,见 FlowCameras.shutdown);这里让它放掉本角色的租约。
+    流水线运行中轮不到这里 —— 物料检测接口早已 409。"""
+    if _FLOW.running:
+        return
+    try:
+        _FLOW.cameras.yield_lease(role)
+    except Exception:                                 # noqa: BLE001
+        pass
+
+
+_PICK_PROVIDER.before_start = _yield_flow_depth_lease
+
 _MAIN_LOOP = None        # uvicorn 主事件循环(lifespan 里记下): 告警中心的「重新启动」
                          # 要从工作线程调异步端点 flow_start,靠它回到主循环
 _TEST_PLAY: dict = {}          # 单动作试跑 {"runner","loop","thread"}
@@ -3960,8 +3977,13 @@ async def flow_start(body: FlowStartBody):
     if body.arms not in ("right", "cutter"):
         # 同进程两个深度客户端会抢同一台相机的租约(hub 一相机一租约):
         # 物料检测页若还持着左相机会话,流水线启动预热必失败(503)。
-        # 这里先释放交棒;流水线停止(_finish)会还,物料检测下次扫描自动重建。
+        # 这里先释放交棒。反方向(2026-12-16):流水线停止后左相机深度会话
+        # 连同租约保留、下次启动直接复用(相机不重启);物料检测页下次要建
+        # 会话时经 _PICK_PROVIDER.before_start 让流水线会话让出租约再重建。
         _PICK_PROVIDER.shutdown()
+    # 预检第⑥步复核过"升降在最高点" → 流水线轮首那次"启动回零"免掉重复的 ws
+    # 往返(2026-12-15;FlowRunner.start 消费后清零,见 lift_home_confirmed)
+    _FLOW.preflight_lift_top = bool(pf.get("lift_at_top"))
     try:
         out = await _call(_FLOW.start, robot, step_mode=body.step_mode,
                           only=body.arms, rounds=body.rounds,
@@ -4088,8 +4110,10 @@ def _tour_start_flow(rounds: int) -> dict:
         raise RuntimeError("每站流水线轮次为 0(只到位不跑流水线),不应启动流水线")
     # 裁剪机构预检 + 不在位先归位(与流水线页 ▶ 同一道, 2026-12-09): 不过
     # 抛 ValueError,由协作线程当"流水线启动失败"暂停;底盘已到站、臂还没动
-    _cutter_preflight()
+    pf = _cutter_preflight()
     _PICK_PROVIDER.shutdown()
+    # 预检复核过"升降在最高点" → 流水线轮首的启动回零免掉重复往返(同 flow_start)
+    _FLOW.preflight_lift_top = bool(pf.get("lift_at_top"))
     # auto_restart=False: 协作里启动被裁剪机构拦下时只发警报,横幅上不给「重新启动」
     # (那会绕开协作编排;协作页自己的"重跑本站流水线"才是正路)
     return _FLOW.start(STATE.robot, step_mode=False, only=None,

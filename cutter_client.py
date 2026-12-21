@@ -788,10 +788,13 @@ def preflight(cfg: dict | None, log=None) -> dict:
                               ~0.1s 回 limit_pos
       ⑤ 升降回原位           status 说不在最高点才发 lift up(撞上限位钉停)
       ⑥ 复核一次 status
-    返回 {"ok", "missing": [阻断原因...], "notes": [做了什么...], "ms"}。
+    返回 {"ok", "missing": [阻断原因...], "notes": [做了什么...], "ms",
+    "lift_at_top"}。lift_at_top=第 ⑥ 步复核时 DI 上限位读到"升降在最高点"
+    (物理可信)——流水线轮首那次"启动回零"据此免掉重复往返(见
+    flow.FlowRunner.lift_home_confirmed);没走到复核/未启用/SIM 一律 False。
     裁剪方案未启用 / SIM → ok 且 notes 说明跳过(不连真机)。"""
     cfg = cfg or {}
-    out = {"ok": True, "missing": [], "notes": []}
+    out = {"ok": True, "missing": [], "notes": [], "lift_at_top": False}
     if not cfg.get("enabled"):
         return out
     url = cfg.get("ws_url") or "ws://172.28.31.127:8765"
@@ -873,6 +876,8 @@ def preflight(cfg: dict | None, log=None) -> dict:
         if not l2.get("at_top"):
             out["notes"].append("复核时升降上限位读数为未到位(与归位结果矛盾)"
                                 " —— 流程轮首还会再回零一次,留意升降台高度")
+            return _fin()
+        out["lift_at_top"] = True         # 复核确认在顶: 流程轮首的回零免掉
         return _fin()
     finally:
         flow.close()

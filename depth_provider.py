@@ -100,6 +100,12 @@ class DepthSession:
             return time.time() - self._color_ts if self._color_ts else float("inf")
 
     @property
+    def depth_age_s(self) -> float:
+        """最近一帧对齐深度帧距今秒数(从未收帧=inf)。"""
+        with self._lock:
+            return time.time() - self._depth_ts if self._depth_ts else float("inf")
+
+    @property
     def alive(self) -> bool:
         """会话真正可用:已启动、自旋线程在跑且从未带错退出。
 
@@ -530,6 +536,10 @@ class DepthProvider:
     def __init__(self):
         self._session: Optional[DepthSession] = None
         self._guard = threading.Lock()
+        # 建新会话前的让位回调 callable(role) | None(2026-12-16): 一个角色的
+        # 深度租约只有一个持有者,流水线停线后把吸取相机的深度会话连租约留在
+        # 池里,物料检测页要建会话时先经它让出来(app.py 挂 FlowCameras.yield_lease)
+        self.before_start = None                       # callable(role) | None
 
     def start_session(self, role: str, need_depth: bool = True) -> dict:
         with self._guard:
@@ -540,6 +550,8 @@ class DepthProvider:
                 if cur.role == role and cur.alive and not cur.frame_stale():
                     return {"already_running": True, **cur.health()}
                 cur.stop()                            # 换角色/自旋已死/帧停更:释放重建
+            if need_depth and self.before_start is not None:
+                self.before_start(role)               # 别处(流水线空闲会话)占着租约先让出
             ensure_ros_env()
             s = DepthSession(role)
             info = s.start(need_depth=need_depth)

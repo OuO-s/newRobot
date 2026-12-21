@@ -269,7 +269,9 @@ def main() -> int:
     chk("H1 index.html 有复选框 flUprightL 与灰字 flUprightInfo",
         sorted(ids) == ["flUprightInfo", "flUprightL"], str(ids))
     ver = re.findall(r'src="/static/app\.js\?v=([^"]+)"', html)
-    chk("H2 app.js 版本号已升(浏览器不会拿旧 app.js 配新页面)", ver == ["20261207-upright"], str(ver))
+    # 版本号不钉死具体名字(别的功能会提版本号,钉死就红): 只要求不早于本功能上线那天
+    chk("H2 app.js 版本号已升(浏览器不会拿旧 app.js 配新页面)",
+        len(ver) == 1 and ver[0][:8].isdigit() and ver[0][:8] >= "20261207", str(ver))
     used = set(re.findall(r"getElementById\('(flUpright[A-Za-z]*)'\)", js))
     chk("H3 新代码用到的 id 页面里都存在", used <= set(ids), f"用到 {sorted(used)}")
     label = _block(html, 'id="flUprightL"', "</label>")

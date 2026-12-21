@@ -2747,6 +2747,7 @@ const FL_PHASE_LABEL = {
   gate_align: 'PBVS对准·中间件', gate_align2: 'PBVS对准·料仓',
   pbvs_goto_obs: '启动PBVS·回观察位',
   wait_pbvs_cal: '等右臂校准完(校准期间左臂不动)',
+  wait_pbvs_share: '等右臂校准完(沿用右臂启动误差)',
   wait_manual_check: '等人工确认(袋不可达·已暂停)', rescan: '人工确认后重扫',
   wait_no_target: '等补料(无可吸目标·已暂停)', wait_alert: '等人工处理故障(已暂停)',
   wait_empty: '等中间件空', wait_filled: '等中间件有料', wait_center: '等中心区空闲',
@@ -2797,6 +2798,7 @@ function flRender(r) {
   document.getElementById('flFrames').value = g.frames;
   document.getElementById('flShareStartup').checked = !!g.share_startup;
   document.getElementById('flLeftWaitCal').checked = !!g.left_wait_cal;
+  document.getElementById('flLeftCalSpeed').value = g.left_cal_speed_pct ?? 0;
   document.getElementById('flRotProp').checked = g.rot_propagate !== false;
   document.getElementById('flIgnoreY').checked = !!g.ignore_y;
   document.getElementById('flRotAxis').value = g.rot_axis || 'any';
@@ -3192,23 +3194,57 @@ function flGripLine(r, arm, slot) {
 }
 
 // ---- 流水线3(裁剪)各隐藏步骤的内容(顺序 = flow.py 实际执行序) ----
+// 校准期间左臂限速并行(gate.left_cal_speed_pct,2026-12-15)是否生效 —— 与后端
+// FlowRunner.cal_source 同判: 『启动测一次』+『校准期间左臂不动』未勾 + 填了限速%
+// + 右臂启动时真会做 PBVS(启用·有参考·B2 有路点)。生效时左臂不再在轮首干等,
+// 沿用右臂启动误差挪到吸完第①摞之后(见 flAdoptBox)。
+function flCalPar(cfg) {
+  const g = (cfg && cfg.gate) || {};
+  const a = ((cfg && cfg.arms) || {}).armright || {};
+  const al = a.align || {};
+  const rCal = (g.mode || 'verify') === 'startup' && al.enabled !== false && !!al.ref
+    && !!((((a.actions || {}).B2_pick || {}).waypoints) || []).length;
+  return rCal && !g.left_wait_cal && +g.left_cal_speed_pct > 0;
+}
+
+// 左臂 · A1 之后(视觉吸取之后): 沿用右臂启动误差 —— 只在『校准期间左臂限速并行』
+// 下显示(否则它仍在列表顶部的轮首框里)
+function flAdoptBox(r) {
+  const g = r.config.gate || {};
+  if (!g.share_startup || !flCalPar(r.config)) return null;
+  return flAutoBox('#6da8d4',
+    '\u{1F9ED} 沿用右臂启动误差(自动 · 仅首轮,吸完第①摞、去 A2 放料之前)', [
+    ['等右臂定标', '勾了『左臂沿用右臂启动误差』: 这里才等右臂启动 PBVS 定标(通常早已收尾,零等待),把同一 Δ 换算到左臂基座系后应用到左臂全部路点;右臂没定标时左臂改用自己的 PBVS 配置'],
+    ['吸不到时', '第①摞在校准前吸不到(没检到袋/直线规划不出): 先沿用 Δ,再回校准好的 A1 重吸一次'],
+  ]);
+}
+
 // 左臂 · 列表顶部: 轮首(_loop_left_cutter 循环体开头)
 function flRoundStartBox(r) {
   const cfg = r.config, g = cfg.gate || {};
   const startup = (g.mode || 'verify') === 'startup';
   const lines = [];
+  const par = !!flCalPar(cfg);          // 校准期间左臂限速并行(与后端生效条件同判)
+  const pct = +g.left_cal_speed_pct || 0;
   if (startup && g.left_wait_cal)
     lines.push(['⏳ 等右臂校准完',
       '勾了『校准期间左臂不动』: 先等右臂启动 PBVS 校准收尾,左臂和升降台才开始动作', true]);
   const gs = flGripText(r, 'armleft', 'start');
   if (gs) lines.push(['🤏 夹爪整形(循环首)', gs]);
   lines.push(['⬆ 升降回零',
-    '升降台先升到最高(撞上限位),保证后面"从最高点降 N 圈 = 中间点"的基准', true]);
+    '升降台先升到最高(撞上限位),保证后面"从最高点降 N 圈 = 中间点"的基准;启动前预检已确认在最高点时免动', true]);
   lines.push(['🔁 升降到中间点(后台)',
-    `与吸第①摞并行: 等上一轮推②完成 → 等右臂取走(EMPTY)→ 升降台从最高点降 ${+(cfg.cutter || {}).middle_revs || 11} 圈到中间点(第①摞接料高度);▶ 左臂测试不等 EMPTY`]);
-  if (startup && g.share_startup)
+    `与吸第①摞并行: 等上一轮推②完成 → 等右臂取走(EMPTY)→${par ? '(首轮先等右臂启动 PBVS 校准收尾)→ ' : ''}升降台从最高点降 ${+(cfg.cutter || {}).middle_revs || 11} 圈到中间点(第①摞接料高度);▶ 左臂测试不等 EMPTY`]);
+  if (startup && g.share_startup && !par)
     lines.push(['🧭 沿用右臂启动误差',
       '勾了『左臂沿用右臂启动误差』: 等右臂启动 PBVS 定标完,把同一 Δ 换算到左臂基座系后应用到左臂全部路点;右臂没定标时左臂改用自己的 PBVS 配置', true]);
+  if (par) {
+    lines.push(['\u{1F422} 校准期间左臂限速 ' + pct + '%',
+      '右臂启动 PBVS 校准收尾前,左臂照常回 A1/扫描/吸取,各段速度不超过该值(与顶栏全局速度取小);校准一收尾,下一段起恢复原速', true]);
+    if (!g.share_startup)
+      lines.push(['\u{26A0} A2 按示教位放',
+        '没勾『左臂沿用右臂启动误差』: A2 按示教位放、不应用右臂定标的 Δ,去 A2 前也不等校准(示教位就是当前的放料位时保持这样;整机挪动后示教位失效才勾它)', true]);
+  }
   return flAutoBox('#6da8d4', '🔁 轮首(自动 · 每轮一遍,标"仅首轮"的只跑第一次)', lines);
 }
 
@@ -3360,6 +3396,7 @@ function flAppendAfter(el, arm, name, r, seps) {
     if (name === 'A1_transfer') {
       put(flPickBox(r));                     // 视觉吸取夹在 A1 与 A2 之间
       put(flGripLine(r, arm, name));         // A1 插槽在吸取之后才执行
+      put(flAdoptBox(r));                    // 校准期间左臂限速并行: 沿用右臂启动误差挪到这里(勾了才显示)
     } else if (name === 'A2_place') {
       put(flUprightNote(r));                 // 颠倒袋转正(勾了才显示): 发生在 A2 点1→点2 段里
       put(flWaitPushBox(r));
@@ -3684,6 +3721,7 @@ document.getElementById('flSaveCfg').addEventListener('click', async () => {
               frames: +document.getElementById('flFrames').value,
               share_startup: document.getElementById('flShareStartup').checked,
               left_wait_cal: document.getElementById('flLeftWaitCal').checked,
+              left_cal_speed_pct: +document.getElementById('flLeftCalSpeed').value || 0,
               rot_propagate: document.getElementById('flRotProp').checked,
               rot_axis: document.getElementById('flRotAxis').value,
               rot_min_deg: +document.getElementById('flRotMin').value || 0.5,

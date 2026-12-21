@@ -663,8 +663,9 @@
           <label>角度上限° <input id="flMaxCorrDeg" type="number" min="1" max="45" step="1" value="10" size="3" title="单次旋转修正上限,超此值停线分型" /></label>
           <label>修正步数 <input id="flIter" type="number" min="1" max="4" step="1" value="2" size="2" /></label>
           <label>测帧中值 <input id="flFrames" type="number" min="1" max="5" step="1" value="3" size="2" /></label>
-          <label title="『启动测一次』模式下:右臂启动PBVS 定标出的 Δ(含码转)按两臂基座关系换算(x 同号、y/z 取反)后,同时应用到左臂全部路点;左臂首轮先等右臂量完再动,自身闸门跳过。只在裁剪方案的双臂整线生效;右臂未定标时左臂按自身 PBVS 配置处理。随本卡保存,按方案独立"><input type="checkbox" id="flShareStartup" /> 左臂沿用右臂启动误差</label>
-          <label title="『启动测一次』模式下:双臂整线启动时,左臂(连裁剪机构的回零/降中间点)等右臂启动PBVS 校准完全部收尾后才开始动作 —— 左臂与机构的大动作会经机体传振,扰动右臂在观察位的测码定标。只影响首轮:冷启动多等一次校准(约10s),稳态节拍不变。右臂不做启动PBVS(停用/无参考)时左臂照常立即开跑。随本卡保存,按方案独立"><input type="checkbox" id="flLeftWaitCal" /> 校准期间左臂不动</label>
+          <label title="『启动测一次』模式下:右臂启动PBVS 定标出的 Δ(含码转)按两臂基座关系换算(x 同号、y/z 取反)后,同时应用到左臂全部路点;左臂首轮先等右臂量完再动(填了『校准期间左臂限速』时改为吸完第①摞、去 A2 放料前才沿用),自身闸门跳过。注意: 左臂 A2 也会跟着 Δ 平移几十毫米 —— A2 的示教位现在就放得准的方案不要勾。只在裁剪方案的双臂整线生效;右臂未定标时左臂按自身 PBVS 配置处理。随本卡保存,按方案独立"><input type="checkbox" id="flShareStartup" /> 左臂沿用右臂启动误差</label>
+          <label title="『启动测一次』模式下:双臂整线启动时,左臂(连裁剪机构的回零/降中间点)等右臂启动PBVS 校准完全部收尾后才开始动作 —— 左臂与机构的大动作会经机体传振,扰动右臂在观察位的测码定标。只影响首轮:冷启动多等一次校准(约10s),稳态节拍不变。右臂不做启动PBVS(停用/无参考)时左臂照常立即开跑。勾了它,下面的『校准期间左臂限速』就不生效。随本卡保存,按方案独立"><input type="checkbox" id="flLeftWaitCal" /> 校准期间左臂不动</label>
+          <label title="上面『校准期间左臂不动』没勾、且是『启动测一次』+裁剪方案的双臂整线时生效:填 1~100 = 右臂启动PBVS 校准期间左臂不再干等,照常回 A1/扫描/吸取,但每一段的速度不超过该值(与顶栏全局速度取小);右臂校准一收尾,下一段起自动恢复原速。升降台等校准收尾后才降。吸完第①摞、去 A2 放料之前才等右臂定标并沿用启动误差(要勾『左臂沿用右臂启动误差』);校准前吸不到(没检到袋/直线规划不出)则沿用后回校准好的 A1 重吸一次。0 = 关(不限速;沿用仍在 A1 之前)。随本卡保存,按方案独立">校准期间左臂限速% <input id="flLeftCalSpeed" type="number" min="0" max="100" step="5" value="0" size="3" /></label>
           <label title="启动测一次模式:勾选=把实测的码姿态变化当真转角,定标时把该臂全部路点姿态一并转过去(整机挪动带角度的场景);取消=只按实测平移量定标,码姿态读数不参与、也不会因它停线。小码远距时码的倾斜姿态噪声有好几度,只测平移请取消。随本卡保存,按方案独立"><input type="checkbox" id="flRotProp" checked /> 定标连带码旋转</label>
           <label title="传播旋转轴(『定标连带码旋转』勾选时生效):任意轴=完整实测姿态变化;只留 Rx/Ry/Rz=只保留绕该基座轴的转角,其余轴的读数不传播也不停线。臂基座系里 y 是上下高度轴:绕 Y=整机停歪的朝向(最稳),绕 X/Z 是倾斜噪声">
             传播旋转轴
@@ -1183,6 +1184,6 @@
   </main>
 
   <div id="toast" class="toast"></div>
-  <script src="/static/app.js?v=20261212-aimbbox"></script>
+  <script src="/static/app.js?v=20261215-calpar"></script>
 </body>
 </html>

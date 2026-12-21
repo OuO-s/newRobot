@@ -66,6 +66,23 @@
     等一次校准,稳态节拍不变。右臂不做启动PBVS(非 startup/停用/无参考/没在
     跑/B2_pick 无路点)时左臂照常立即开跑。见 _wait_right_cal。
 
+  - 校准期间左臂限速并行(gate.left_cal_speed_pct,2026-12-15;仅裁剪方案的双臂
+    整线,且 left_wait_cal 未勾): 上一个开关的"折中版" —— 右臂启动PBVS 进行期间
+    左臂不再干等,照常回 A1/扫描/吸取,但每一段下发的速度钳到 ≤ 该百分比(与全局
+    速度取小;_cal_speed 是唯一入口: 关节回放/直线/重锚/吸取的笛卡尔段都走它)。
+    右臂一收尾(startup_done)下一段起自动恢复原速。首轮三个时机跟着调:
+      ① 裁剪升降台等校准收尾才降(机构动作不受臂速限制,单独隔振;1.7s,远早于
+         臂到 A2,不占节拍);
+      ② 沿用右臂启动误差(gate.share_startup)从"A1 之前"推迟到"吸完第①摞、去
+         A2 放料之前" —— 视觉吸取自己定位袋,没校准也能吸;A2 是盲放托盘的示教
+         点,共享开着就得带上 Δ 才去(见 _pick_pre_cal 之后的那次
+         _adopt_shared_startup;共享没开则 A2 照示教位放、不等);
+      ③ 校准前吸不到(没检到袋 / 候选袋直线规划不出且臂还没动)不急着挂起报警:
+         等校准收尾、沿用 Δ 之后回校准好的 A1 重吸一次(_pick_pre_cal;靠
+         _RetryPickAfterCal 从挂起点折回)。右臂没定标/重吸仍不成 → 照常挂起。
+    右臂不做启动PBVS / 单臂左测时整套不生效(不限速、沿用时机照旧在 A1 之前)。
+    默认 0=关,老方案逐位不变。
+
   - 左臂跳过视觉吸取(arms.armleft.skip_pick,2026-12-01;按方案保存,默认
     关): 裁剪/经典左臂循环里 A1 到位后不检测、不吸取,直接去 A2 —— 只测
     PBVS/放料位用。A2 处的"放料"只是断真空指令,令牌/机构时序不变。
@@ -442,6 +459,14 @@ class _Abort(Exception):
     """软停(段边界)。"""
 
 
+class _RetryPickAfterCal(Exception):
+    """『校准期间左臂限速并行』专用内部控制流(2026-12-15,不是故障): 校准前
+    吸取没成(没检到袋 / 候选袋直线规划不出且臂还没动)时,从挂起点折回
+    ArmLoop._pick_pre_cal —— 由它等右臂校准收尾、沿用 Δ 后回校准好的 A1 重吸。
+    只在 _pre_cal_retry 置位期间抛,也只由 _pick_pre_cal 接;漏出去会被当
+    普通异常停线(看得见,不会悄悄吞掉)。"""
+
+
 class FlowError(RuntimeError):
     """启动前置检查失败(消息面向用户)。"""
 
@@ -494,9 +519,11 @@ class FlowCameras:
         # 右臂启动PBVS 调 get("right") 不被左相机堵住; 同角色并发
         # (后台预热 + 首次扫描)仍在同一把锁上串行并复用同一会话。
         self._role_locks: dict[str, threading.Lock] = {}
-        # 关闭代数: shutdown() 递增,防止停线时正在 start() 的后台预热
-        # 返回后把会话塞回池里造成深度租约泄漏。
-        self._gen = 0
+        # 关闭代数(按角色): shutdown()/yield_lease() 对被关闭的角色递增,防止
+        # 停线时正在 start() 的后台预热返回后把会话塞回池里造成深度租约泄漏。
+        # 按角色记(2026-12-16): 停线时保留的角色(见 shutdown 的 keep)不递增,
+        # 途中正在建的那个会话建完照常入池、一并保留。
+        self._gens: dict[str, int] = {}
 
     def _lock_of(self, role: str) -> threading.Lock:
         with self._lock:
@@ -510,7 +537,7 @@ class FlowCameras:
         with self._lock_of(role):
             with self._lock:
                 s = self._sessions.get(role)
-                gen = self._gen
+                gen = self._gens.setdefault(role, 0)
             if s is not None and s.is_running:
                 if need_depth and not s._lease_ok:   # 彩色会话升级为深度会话
                     s.stop()
@@ -537,7 +564,7 @@ class FlowCameras:
             s = DepthSession(role, client_prefix="webapp_flow_")
             s.start(need_depth=need_depth)       # 失败抛 DepthError
             with self._lock:
-                if self._gen != gen:
+                if self._gens.get(role, 0) != gen:
                     stale = True
                 else:
                     self._sessions[role] = s
@@ -550,16 +577,65 @@ class FlowCameras:
                 raise DepthError("相机会话已被关闭")
             return s
 
-    def shutdown(self):
+    @staticmethod
+    def _keepable(s) -> bool:
+        """停线后还值不值得留着: 持有租约、自旋线程活着、彩色和对齐深度帧都在
+        更新(即 get() 的复用判据,外加租约与深度帧)。停更的会话留着只会占着
+        租约让 hub 空转重连,照常放掉 —— hub 会把相机按纯彩色重启。"""
+        try:
+            return bool(getattr(s, "_lease_ok", False) and s.is_running
+                        and s.alive and s.color_age_s <= 5.0
+                        and getattr(s, "depth_age_s", 0.0) <= 5.0)
+        except Exception:                             # noqa: BLE001
+            return False
+
+    def shutdown(self, keep: tuple = ()):
+        """停掉池里的会话并释放深度租约。keep 里的角色例外: 会话若仍可用
+        (_keepable)就连同租约、心跳原样留在池里,下次 get() 直接复用 ——
+        hub 不必再重启相机管线(2026-12-16: 每换一次租约持有者 hub 都把相机
+        重启一遍,左相机带深度重启偶发起不来,一卡住只能重插相机)。"""
+        keep = tuple(keep or ())
         with self._lock:
-            self._gen += 1
-            sessions = list(self._sessions.values())
-            self._sessions.clear()
-        for s in sessions:
+            drop = []
+            for r, s in list(self._sessions.items()):
+                if r in keep and self._keepable(s):
+                    continue
+                self._sessions.pop(r, None)
+                drop.append(s)
+            for r in self._gens:
+                if r not in keep:
+                    self._gens[r] += 1
+        for s in drop:
             try:
                 s.stop()
             except Exception:                         # noqa: BLE001
                 pass
+
+    def yield_lease(self, role: str):
+        """让出某个角色的深度租约(物料检测页要建自己的深度会话时由 app.py
+        调用): 停掉本池里该角色持有租约的会话;只订彩色的会话不占租约,不动。"""
+        with self._lock:
+            s = self._sessions.get(role)
+            if s is None or not getattr(s, "_lease_ok", False):
+                return
+            self._sessions.pop(role, None)
+            self._gens[role] = self._gens.get(role, 0) + 1
+        try:
+            s.stop()
+        except Exception:                             # noqa: BLE001
+            pass
+
+    def peek(self, role: str, need_depth: bool = False):
+        """看一眼池里该角色有没有现成可复用的会话(不建、不改)。"""
+        with self._lock:
+            s = self._sessions.get(role)
+        if s is None or not s.is_running:
+            return None
+        if need_depth and not getattr(s, "_lease_ok", False):
+            return None
+        if not s.alive or s.color_age_s > 5.0:
+            return None
+        return s
 
     # scan_once 需要的 provider 形状(start_session/session)
     def as_pick_provider(self, role: str):
@@ -715,8 +791,43 @@ class ArmLoop:
         self.single_shot = False
         # 轮次(start(rounds=N)): 该臂跑满 N 个循环后自动停;None=连续
         self.max_cycles = None
+        # 校准期间左臂限速并行(gate.left_cal_speed_pct,2026-12-15):
+        #   _cal_note  0=还没限过速 1=已提示"校准期间限速" 2=已提示"恢复原速"
+        #              (两条提示各只出一次,看日志知道哪几段被钳了)
+        #   _pre_cal_retry  True=正在做"校准前吸取": 这期间没检到袋/规划不出
+        #              不挂起,抛 _RetryPickAfterCal 折回 _pick_pre_cal(见那里)
+        self._cal_note = 0
+        self._pre_cal_retry = False
 
     # ------------------------------------------------------------ 基础
+    def _cal_speed(self, speed) -> int:
+        """下发给臂的速度经『校准期间左臂限速』钳位: 右臂启动PBVS 进行中,左臂
+        每一段取 min(原速, 上限);不在窗口内(或本功能没开/本臂不适用)原样返回。
+        左臂所有会动的东西都从这里取速度 —— 关节回放(play_action)、笛卡尔
+        直线(move_target: 吸取下探/上抬/回位、过渡点、『直线到达』、重锚)。
+        测试替身 runner 没有.cal_speed_cap 时视为不限速。"""
+        try:
+            spd = int(speed)
+        except (TypeError, ValueError):
+            spd = 15
+        fn = getattr(self.runner, "cal_speed_cap", None)
+        cap = fn(self.arm) if callable(fn) else None
+        if not cap:
+            if self._cal_note == 1:
+                self._cal_note = 2
+                self.say("右臂启动PBVS 已收尾 —— 左臂从下一段起恢复原速")
+            return spd
+        if self._cal_note == 0:
+            self._cal_note = 1
+            self.say(f"🐢 校准期间左臂限速: 右臂启动PBVS 收尾前,左臂各段速度"
+                     f" ≤{int(cap)}%(『校准期间左臂不动』未勾选,左臂并行动作)")
+        return min(spd, int(cap))
+
+    def _cal_source(self):
+        """『校准期间左臂限速并行』的作用对象: 本次会做启动PBVS 的右臂循环
+        (FlowRunner.cal_source);本功能没开/右臂不做定标 → None。"""
+        fn = getattr(self.runner, "cal_source", None)
+        return fn() if callable(fn) else None
     def say(self, msg: str):
         self.log.append(f"[{time.strftime('%H:%M:%S')}] {msg}")
         self.runner.runlog.line(f"[{self.arm}] {msg}")
@@ -1018,8 +1129,10 @@ class ArmLoop:
             self.runner.handoff.wait_center_free(self)
         if not reanchor and self._shifted_wps is None:
             self._gate_offset = None            # 绝对回放: 挂起的修正作废
-        # 动作级覆盖极少用;缺省=顶栏全局速度(每动作取一次,改了即时生效)
-        speed = act.get("speed") or speed_store.get_speed(self.arm)
+        # 动作级覆盖极少用;缺省=顶栏全局速度(每动作取一次,改了即时生效)。
+        # 再过一道『校准期间左臂限速』(右臂启动PBVS 进行中才钳,否则原样)
+        speed = self._cal_speed(act.get("speed")
+                                or speed_store.get_speed(self.arm))
         vac = act.get("vacuum") or None
         # 直线到达(动作级,2026-12-10;默认关): 各路点走笛卡尔直线,不走关节插值
         linear = bool(act.get("linear"))
@@ -1349,8 +1462,9 @@ class ArmLoop:
         xy_t = (float(tol_xy_mm) if tol_xy_mm
                 else float(mv["xy_res_tol_mm"]))
         z_t = float(tol_z_mm) if tol_z_mm else float(mv["z_res_tol_mm"])
-        spd = (int(speed) if speed is not None
-               else speed_store.get_speed(self.arm))
+        spd = self._cal_speed(
+            int(speed) if speed is not None
+            else speed_store.get_speed(self.arm))
         m0 = time.monotonic()
         for attempt in range(2):
             self.check_abort()
@@ -2015,6 +2129,36 @@ class ArmLoop:
             return
         self.scan_and_pick(from_current=from_current)
 
+    def _pick_pre_cal(self, tag: str) -> bool:
+        """『校准期间左臂限速并行』下首轮、沿用右臂 Δ 之前的吸取(2026-12-15)。
+        视觉吸取自己定位袋、不靠示教平移,没校准也能吸 —— 能吸就吸。吸不到
+        (没检到袋 / 候选袋直线规划不出且臂还没动: _hold_no_target 与
+        _manual_check_skip 抛出的 _RetryPickAfterCal)则不急着挂起报警: 等右臂
+        启动PBVS 收尾、把 Δ 沿用给左臂(A1/A2 一起重解)后,回到校准好的 A1 重扫
+        重吸一次 —— 整机停靠有偏差时,带上 Δ 的 A1 才是示教时那个吸取位。
+        右臂没定标(无 Δ 可沿用)或重吸仍不成 → 照常走挂起路径(人工处理)。
+        返回 True=沿用这一步在这里已经做过(含"右臂没定标";调用方据此不再去
+        A2 前重复一次);False=这次吸取顺利,沿用留到去 A2 之前。"""
+        self._pre_cal_retry = True
+        try:
+            self._pick_or_skip(tag)
+            return False                      # 吸到了: 沿用留到去 A2 之前
+        except _RetryPickAfterCal as e:
+            why = str(e)
+        finally:
+            self._pre_cal_retry = False
+        self.say(f"⏳ 校准前吸取未成({why}) —— 等右臂校准收尾、沿用 Δ 后回"
+                 "校准好的 A1 重吸一次")
+        if not self._adopt_shared_startup(head="A1"):
+            self.say("启动误差共享: 本次无 Δ 可沿用 —— 回到原流程重试一次"
+                     "(仍吸不到就照常挂起等人工)")
+            self._pick_or_skip(tag)
+            return True
+        self.say("▶ 已沿用右臂启动误差: 回到校准好的 A1 重扫重吸")
+        self.play_action("A1_transfer")
+        self._pick_or_skip(tag)
+        return True
+
     def _upright_cfg(self):
         """本臂的『颠倒袋自动转正』配置(arms.<arm>.upright_fix);没有就 None。
         配置里没有这一项(老方案/测试用的最小配置)一律当关。"""
@@ -2111,6 +2255,11 @@ class ArmLoop:
             what = "物料检测没有可吸的目标"
             fix = ("请补料(或到『物料检测』页检查检测配置/光照/相机)后点继续 —— "
                    "继续后将重新扫描,按顺序吸取")
+        if getattr(self, "_pre_cal_retry", False):
+            # 校准期间左臂限速并行 · 校准前吸取(2026-12-15): 这会儿右臂可能还在
+            # 定标、左臂 A1 还没带上 Δ —— 先不挂起报警,折回 _pick_pre_cal: 等校准
+            # 收尾、沿用 Δ 后回校准好的 A1 重吸一次。此刻臂停在扫描位、手上无料
+            raise _RetryPickAfterCal(f"{what}({reason})" if reason else what)
         self.say(f"⏸ {what}: 臂停在当前位、手上无料,流水线暂停等人工 —— {fix}")
         # 箱空了/全跳过了: 之前那条"料量不足"的预警已被这条警报覆盖
         self.runner.clear_warning("pick_low_material")
@@ -2162,12 +2311,20 @@ class ArmLoop:
         return {"per": per, "idx": idx, "need_this": per - (idx - 1),
                 "rounds_left": left, "need": need}
 
-    def _manual_check_skip(self, row: dict, aim, why: str) -> None:
+    def _manual_check_skip(self, row: dict, aim, why: str,
+                           moved: bool = False) -> None:
         """这一袋直线规划不出(或超水平行程护栏): 臂不动 → 发人工干预信号
         并把流水线**挂起**(不算失败、轮次不丢),等人工在横幅点「继续」
         (软停/急停/终止则在挂起里抛 _Abort)→ 把它记入本次运行已跳过。
         绝不自动退回分段走廊: 整箱俯视布局下走廊的"降"段其实是贴着袋面的
-        横向平移,会掠过整排袋/箱壁。"""
+        横向平移,会掠过整排袋/箱壁。
+        moved=True(2026-12-15): 调用方说明规划失败前臂已经动过(过渡点模式下
+        已先走到过渡点)—— 这时『校准前吸取』的自动折返不接(臂不在 A1,回 A1
+        的路径没有保证),照常走人工挂起。"""
+        if not moved and getattr(self, "_pre_cal_retry", False):
+            # 校准期间左臂限速并行 · 校准前吸取: 臂还在 A1、没动过 —— 不挂起,
+            # 折回 _pick_pre_cal(等校准收尾、沿用 Δ 后回校准好的 A1 重吸一次)
+            raise _RetryPickAfterCal(f"袋 {row.get('label', '?')} 直线规划不出: {why}")
         self.runner.hold_for_manual_check(self, row, aim, why)
         d = self.runner.defer_pick(row, why)
         self.say(f"▶ 人工确认继续: {d.get('label')} 本次运行不再吸,"
@@ -2282,12 +2439,21 @@ class ArmLoop:
                 self.say(f"② 过渡点→袋心 两段直线(过渡点 "
                          f"{av.get('created', '?')} 示教;规划不出则挂起"
                          "等人工确认)")
+                # 两段分开接: 第一段(→过渡点)规划失败时臂还在 A1;第二段
+                # (过渡点→袋心)规划失败时臂已离开 A1 —— 『校准前吸取』的自动
+                # 折返只接前者(2026-12-15,见 _manual_check_skip 的 moved)
                 try:
                     go(av_pos, av_rpy, "direct_gate")
-                    go(aim, tgt_rpy, "direct")
                 except RobotError as e:
                     if getattr(e, "plan_failed", False):
                         self._manual_check_skip(row, aim, str(e))
+                        return None
+                    raise        # 运动后验证失败等: 臂已动,按原逻辑停线
+                try:
+                    go(aim, tgt_rpy, "direct")
+                except RobotError as e:
+                    if getattr(e, "plan_failed", False):
+                        self._manual_check_skip(row, aim, str(e), moved=True)
                         return None
                     raise        # 运动后验证失败等: 臂已动,按原逻辑停线
                 ret_pos, ret_rpy = av_pos, av_rpy   # 返回终点 = 过渡点
@@ -2351,7 +2517,8 @@ class ArmLoop:
             self.say(f"①+ 关节回放悬停位"
                      f"({hover_pose.get('created', '?')} 示教)")
             self._traj([{"joints_deg": hover_pose["joints_deg"]}],
-                       speed_store.get_speed(self.arm), "hover_replay")
+                       self._cal_speed(speed_store.get_speed(self.arm)),
+                       "hover_replay")
         while True:
             # 整箱顺序(2026-12-04): rows 已按 层(上→下)·右→左·固定位号排好;
             # 本次运行里人工确认跳过的袋(按位置记)不再吸
@@ -2824,7 +2991,7 @@ class ArmLoop:
             if done is not None:
                 done.set()
 
-    def _adopt_shared_startup(self) -> bool:
+    def _adopt_shared_startup(self, head: str | None = None) -> bool:
         """左臂沿用右臂本次的启动误差(gate.share_startup,2026-12-01)。
         裁剪方案左臂循环首轮、第一个吃 Δ 的动作(A1)之前调一次。
 
@@ -2840,7 +3007,12 @@ class ArmLoop:
           - 右臂没在跑(单臂左测),或按 _loop_right 的判据它本次不会做
             启动PBVS(B2_pick 无路点)→ 不等,同上。
         等待可软停(_wait_evt);右臂启动中途失败会置全线 abort,这里随之
-        抛 _Abort —— 不会带着半个 Δ 往下走。返回 True=已沿用并重解。"""
+        抛 _Abort —— 不会带着半个 Δ 往下走。返回 True=已沿用并重解。
+
+        head(2026-12-15,『校准期间左臂限速并行』把沿用推迟之后用): "A2"=吸完
+        第①摞、去 A2 放料之前;"A1"=校准前吸不到、回 A1 重吸之前。给了 head 且
+        右臂早已收尾 = 不进等待相位、不出"请勿按停止",直接沿用(通常零等待);
+        None=原样(A1 之前等右臂量完)。"""
         if not self._share_startup_on():
             return False
         arms = getattr(self.runner, "arms", None) or {}
@@ -2861,10 +3033,16 @@ class ArmLoop:
             self.runner.runlog.event("startup_share", self.arm,
                                      result="no_source", why="no_event")
             return False
-        self.set_phase("wait_pbvs_share")
-        self.say("启动误差共享: 等右臂启动PBVS 定标(回观察位+测码+重解),"
-                 "拿到 Δ 后换算到左臂基座系沿用给左臂全部路点"
-                 " —— 请勿按停止")
+        where = {"A2": "吸完第①摞、去 A2 放料之前",
+                 "A1": "校准前吸不到、回 A1 重吸之前"}.get(head or "")
+        waiting = not evt.is_set()
+        if head is None or waiting:
+            self.set_phase("wait_pbvs_share")
+            self.say("启动误差共享"
+                     + (f"(校准期间左臂限速并行 · {where})" if where else "")
+                     + ": 等右臂启动PBVS 定标(回观察位+测码+重解),拿到 Δ 后"
+                       "换算到左臂基座系沿用给左臂全部路点"
+                     + ("" if where else " —— 请勿按停止"))
         t0 = time.monotonic()
         self._wait_evt(evt)
         waited = round(time.monotonic() - t0, 2)
@@ -3181,6 +3359,12 @@ class ArmLoop:
         home_done = False
         shared_done = False    # 启动误差跨臂共享只做一次(首轮,见下)
         cal_waited = False     # 校准期间左臂不动也只做一次(首轮,见下)
+        # 校准期间左臂限速并行(gate.left_cal_speed_pct,2026-12-15): 右臂本次会做
+        # 启动PBVS 才生效 —— 左臂不再干等校准,限速并行回 A1/扫描/吸取;升降台
+        # 与"沿用右臂启动误差"推迟到吸完第①摞之后(各见下)。限速本身在
+        # _cal_speed 里按右臂 startup_done 现查,收尾即解除
+        cal_src = self._cal_source()
+        cal_par = cal_src is not None
         # 上一轮推②的完成状态(fin2 线程置位): 放下1摞前等托盘让位。
         # 注意不能用句柄直接 wait —— fin2 已把句柄收走,再 wait 会报
         # "不存在或已收尾"(15:07 实跑踩过)
@@ -3203,14 +3387,23 @@ class ArmLoop:
                 # 启动回零(每次运行仅一次): 保证"从最高点降 N 圈=中间点"
                 # 的基准成立 —— 之后每轮推②联动升到上限位自动重对齐
                 self.set_phase("cutter_home")
-                self.say("裁剪: 启动回零 —— 升降升到最高(撞上限位钉停)")
-                # 机构步: 失败不停线 —— 挂起等人工,「继续」后重发(此时只有本线程
-                # 在跑,手动面板放行是安全的)。回零是"升到上限位",重发无副作用
-                self._cutter_step(
-                    "lift_home", "升降回零(升到最高)",
-                    cut.lift_home_top, abort_cb=ab,
-                    fix="请到流水线页裁剪面板查状态,或手动『⬆ 升到最高』;"
-                        "确认升降台上方无异物、驱动器供电正常")
+                if getattr(self.runner, "lift_home_confirmed", False):
+                    # 启动前预检第⑥步已复核 DI 上限位=升降在最高点(2026-12-15):
+                    # 免掉这次重复的 ws 往返(实测 0.1~0.8s),基准同样成立。
+                    # 没经过预检/SIM/预检没复核到这一步 → 标记为 False,照常回零
+                    self.say("裁剪: 启动回零 —— 启动前预检已确认升降在最高点,"
+                             "免动")
+                    self._cut_step("lift_home", time.time())
+                else:
+                    self.say("裁剪: 启动回零 —— 升降升到最高(撞上限位钉停)")
+                    # 机构步: 失败不停线 —— 挂起等人工,「继续」后重发(此时只有
+                    # 本线程在跑,手动面板放行是安全的)。回零是"升到上限位",
+                    # 重发无副作用
+                    self._cutter_step(
+                        "lift_home", "升降回零(升到最高)",
+                        cut.lift_home_top, abort_cb=ab,
+                        fix="请到流水线页裁剪面板查状态,或手动『⬆ 升到最高』;"
+                            "确认升降台上方无异物、驱动器供电正常")
                 home_done = True
             a2_simple = len(a2act["waypoints"]) <= 2   # 点2=释放位(现场确认)
             # 本轮已断真空放料计数(推②前须=2): 2 点示教数显式断真空,
@@ -3224,11 +3417,20 @@ class ArmLoop:
             # 提前到轮首后,臂到点时升降已在中间点(稳态本来就有此并行)。
             prev_done, prev_box = p2_done, p2_box
             lift_done, lift_box = threading.Event(), {}
+            # 校准期间左臂限速并行(仅首轮): 升降台等右臂测码收尾再降 ——
+            # 机构动作不受臂速限制,是另一个振源;降中间点只要 1.7s,而臂带着
+            # 第①摞到 A2 至少十来秒,不占节拍
+            cal_evt = (getattr(cal_src, "startup_done", None)
+                       if (cal_par and self.cycles == 0) else None)
 
             def _lift_mid():
                 try:
                     if prev_done is not None:
                         self._wait_evt(prev_done, prev_box)
+                    if cal_evt is not None and not cal_evt.is_set():
+                        note("裁剪: 升降台等右臂启动PBVS 校准收尾再降到中间点"
+                             "(校准期间左臂限速并行)")
+                        self._wait_evt(cal_evt)
                     if not self.single_shot:
                         hand.wait_fixture("EMPTY", _Quiet())
                     note("裁剪: 升降到中间点(第1摞接料高度)"
@@ -3250,16 +3452,24 @@ class ArmLoop:
                 finally:
                     lift_done.set()
             self._spawn(_lift_mid, f"cutter-liftmid-{self.cycles + 1}")
-            if not shared_done:
+            if not shared_done and not cal_par:
                 # 启动误差跨臂共享(gate.share_startup,2026-12-01): 首轮一次。
                 # A1 是左臂第一个吃 Δ 的动作,必须在它之前沿用完;放在这里
                 # 是让上面的启动回零/升降线程先并行走掉,等待不白占节拍。
                 # 开关关着时是空操作(直接 return),行为与原先逐位一致。
+                # (校准期间左臂限速并行时这里不沿用: 推迟到吸完第①摞、去 A2
+                #  之前 —— 第①摞从不带 Δ 的 A1 吸,见下)
                 shared_done = True
                 self._adopt_shared_startup()
             # ── 第 1 摞: 吸取 → A2 点2 →(等上轮推②让位)→ 放 ──
             self.play_action("A1_transfer")            # A1=吸取位
-            self._pick_or_skip("pick1")                # 到位后自动视觉吸取
+            if cal_par and not shared_done:
+                # 校准期间左臂限速并行: 这一摞从(还没带 Δ 的)A1 吸,吸不到就等
+                # 校准收尾、沿用后回校准好的 A1 重吸一次(沿用在这里做过 →
+                # 返回 True,下面去 A2 之前不再重复)
+                shared_done = self._pick_pre_cal("pick1")
+            else:
+                self._pick_or_skip("pick1")                # 到位后自动视觉吸取
             self.post_grip("A1_transfer")
             # ── 机构故障早发现(2026-12-09): 吸完第①摞时看一眼两个后台结果 ──
             # 上一轮推②没完成(FILLED 没置、托盘没带着两摞回到最高点;本轮轮首的
@@ -3272,6 +3482,12 @@ class ArmLoop:
             if lift_box.get("fault"):
                 self.say("⚠ 升降未到中间点 —— 臂留在吸取位,挂起等人工处理")
                 self._resolve_cutter_fault(lift_box)
+            if not shared_done:
+                # 校准期间左臂限速并行: 第①摞已吸好 —— A2 是盲放托盘的示教点,
+                # 去之前先等右臂定标、把 Δ 沿用给左臂全部路点(share_startup
+                # 开着才真沿用;右臂通常早已收尾,这里零等待)
+                shared_done = True
+                self._adopt_shared_startup(head="A2")
             fix = self._bag_j7_deg                # 颠倒袋转正(0=不转)
             applied = self.play_action("A2_place", wp_range=(0, 2),   # 到点2等/放
                                        j7_fix=fix) or 0.0
@@ -3982,6 +4198,8 @@ class FlowRunner:
     def __init__(self):
         self.robot: TianlianRobot | None = None
         self.cameras = FlowCameras()
+        # 停线后保留深度会话(含租约)的角色 = 吸取相机(2026-12-16,见 _finish)
+        self.cam_keep_role: str | None = None
         self.finder = MarkerFinder()
         self.handoff = Handoff(self)
         self.runlog = flow_runlog.NullLogger()
@@ -3997,6 +4215,12 @@ class FlowRunner:
         self.arms: dict[str, ArmLoop] = {}
         self.pick_adapter = None
         self._warmup_thread: threading.Thread | None = None
+        # 预检对升降位置的确认(2026-12-15): app.py 每次启动前按裁剪预检结果
+        # 置 preflight_lift_top(预检第⑥步复核 DI 上限位=在最高点 才是 True),
+        # start() 把它消费成本次运行的 lift_home_confirmed 后清零 —— 左臂轮首
+        # 那次"启动回零"据此免掉重复的 ws 往返。没经过预检的启动一律 False
+        self.preflight_lift_top = False
+        self.lift_home_confirmed = False
         self.cfg: dict = {}
         self.cutter: CutterFlow | None = None   # 裁剪方案启用时构建
         # 轮次口径(2026-11-12,流水线3): 一整轮 = 左臂吸放两摞 + 右臂夹完
@@ -4318,6 +4542,12 @@ class FlowRunner:
         自己的"重跑本站流水线",横幅上再给一个入口会绕开协作的编排。"""
         if self._running:
             raise FlowError("流水线已在运行")
+        # 启动前预检对升降位置的确认(app.py 在调本函数之前按预检结果置位
+        # preflight_lift_top): 一进来就消费进本次运行 —— 预检复核过"升降在
+        # 最高点"时,左臂轮首的启动回零免掉重复往返(见 _loop_left_cutter)。
+        # 消费即清: 下次启动没经过预检(测试/脚本直接 start)就不带旧结论
+        self.lift_home_confirmed = bool(self.preflight_lift_top)
+        self.preflight_lift_top = False
         # 人工触发的新一次启动(含协作暂停后的恢复、横幅上的「重新启动」)= 上一条
         # 运行留下的警报都已过时: 全部收掉(含暂停登记 —— 流水线没在跑,不会有
         # 活着的挂起);没处理的袋/故障会再次触发新信号,不会丢告警
@@ -4403,11 +4633,57 @@ class FlowRunner:
             self.runlog = flow_runlog.NullLogger()
             self.arm_sim = self.valve_real = False   # 没起来就不算测试在跑
             self.timing = {}
+            self.lift_home_confirmed = False
             raise
 
     def cutter_on(self) -> bool:
         """裁剪机构方案(本臂循环编排分支/中心锁旁路都看它)。"""
         return bool((self.cfg.get("cutter") or {}).get("enabled"))
+
+    def _cal_par_pct(self) -> int:
+        """『校准期间左臂限速并行』(gate.left_cal_speed_pct)的速度上限%;
+        本次运行没开 = 0。生效前提: 『启动测一次』模式 + 『校准期间左臂不动』
+        未勾(那个开关优先,整段等校准)。"""
+        try:
+            g = self.cfg.get("gate") or {}
+            if g.get("mode") != "startup" or g.get("left_wait_cal"):
+                return 0
+            return max(0, min(int(g.get("left_cal_speed_pct") or 0), 100))
+        except (AttributeError, TypeError, ValueError):   # cfg 不是字典的极简桩
+            return 0
+
+    def cal_source(self):
+        """『校准期间左臂限速并行』的作用对象: 本次会做启动PBVS 的右臂循环;
+        条件不满足 → None(本功能没开 / 右臂没在跑 / 右臂 PBVS 停用·无参考·
+        B2_pick 无路点 —— 它启动时根本不测码,左臂没什么可并行,行为照旧)。
+        判据与右臂 _startup_pbvs_run 一致(那里多一个"已定标"的幂等标记,
+        只在跑起来之后才会置,这里不管)。"""
+        if not self._cal_par_pct():
+            return None
+        src = (getattr(self, "arms", None) or {}).get("armright")
+        if src is None or getattr(src, "startup_done", None) is None:
+            return None
+        try:
+            ra = self.cfg["arms"]["armright"]
+            slot = ra.get("align") or {}
+            if (not ra["actions"]["B2_pick"]["waypoints"]
+                    or not slot.get("enabled", True) or not slot.get("ref")):
+                return None
+        except (KeyError, TypeError, AttributeError):
+            return None
+        return src
+
+    def cal_speed_cap(self, arm: str) -> int | None:
+        """当前对 arm 生效的『校准期间左臂限速』上限(%),None=不限速。
+        只在 左臂 + 本功能已开 + 右臂本次会做启动PBVS 且尚未收尾(startup_done
+        未置位)时有值;右臂一收尾(定标成功/停用/无参考/抛错)即解除 ——
+        ArmLoop._cal_speed 在每一段下发时现查,所以"下一段起恢复原速"。"""
+        if arm != "armleft":
+            return None
+        src = self.cal_source()
+        if src is None or src.startup_done.is_set():
+            return None
+        return self._cal_par_pct()
 
     def _start_arms(self, cfg: dict, robot, only_arm, step_mode: bool):
         self.handoff = Handoff(self)
@@ -4433,6 +4709,7 @@ class FlowRunner:
         else:
             role = pick_store.load_config().get("cam_role", "left")
             self.pick_adapter = self.cameras.as_pick_provider(role)
+            self.cam_keep_role = role
             if only_arm == "armright":
                 self.cameras.get(cfg["arms"]["armright"]["cam_role"])
             elif only_arm == "armleft":
@@ -4478,7 +4755,9 @@ class FlowRunner:
                 return
             t0 = time.monotonic()
             try:
-                self.cameras.get(role, need_depth=True)
+                peek = getattr(self.cameras, "peek", None)
+                kept = peek(role, need_depth=True) if peek else None
+                sess = self.cameras.get(role, need_depth=True)
             except Exception as e:                     # noqa: BLE001
                 if self.abort_event.is_set() or not self._running:
                     return
@@ -4491,7 +4770,11 @@ class FlowRunner:
             dt = round(time.monotonic() - t0, 3)
             if self.abort_event.is_set() or not self._running:
                 return
-            self.note(f"左相机({role})后台预热完成({dt:.2f}s,与右臂校准并行)")
+            if kept is not None and sess is kept:
+                self.note(f"左相机({role})沿用停线时保留的深度会话"
+                          f"(相机未重启,{dt:.2f}s)")
+            else:
+                self.note(f"左相机({role})后台预热完成({dt:.2f}s,与右臂校准并行)")
             self.runlog.event("cam_warmup", "armleft", role=role,
                               ok=True, duration_s=dt)
         t = threading.Thread(target=_run, daemon=True, name="flow-cam-warmup")
@@ -4629,13 +4912,18 @@ class FlowRunner:
         self._threads = []
         self.arm_sim = False            # 测试标记只属于刚结束的这一次运行
         self.valve_real = False
+        self.lift_home_confirmed = False    # 预检对升降位置的确认只属于本次运行
         if self.cutter is not None:
             try:
                 self.cutter.close()         # 断开 ws(不动机构,动作已收尾)
             except Exception:                       # noqa: BLE001
                 pass
+        # 软停/跑完不急着放吸取相机的深度会话: 连同租约留在池里,下次启动
+        # 直接复用,hub 不必再重启相机(2026-12-16)。物料检测页要扫描时经
+        # _PICK_PROVIDER.before_start → FlowCameras.yield_lease 让出。
+        keep_role = getattr(self, "cam_keep_role", None)
         try:
-            self.cameras.shutdown()
+            self.cameras.shutdown(keep=((keep_role,) if keep_role else ()))
         except Exception:                           # noqa: BLE001
             pass
         # 自然跑完(轮次到/单臂测试)=完成;软停/异常=停止
