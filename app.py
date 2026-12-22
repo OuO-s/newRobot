@@ -60,6 +60,7 @@ from pick_flow import (PickJob, compute_align_residual, precheck_rows,
 
 import flow_runlog
 import flow_store
+import flow_debug
 import alert_center
 import intervention
 import resume_store
@@ -89,6 +90,10 @@ _FLOW = FlowRunner()
 # 新建一次性的 FlowRunner(如单动作试跑),入口不能跟着"谁最后构造谁接管"
 # (2026-12-10 事故: 试跑把入口顶掉,横幅「继续」点了不放行)。
 alert_center.ALERTS.register_resumer("flow", _FLOW._resume_from_alert)
+# 点位调试(2026-12-22)锁存的启动 Δ 只在整机不动时成立: 调试会话拿这份 1Hz 的
+# 整机状态快照(底盘位姿/升降/腰)比对,底盘开走或升降动了就让会话失效
+flow_debug.set_body_state_source(
+    lambda: STATE.status_poller.snapshot() if STATE.status_poller else None)
 
 
 def _yield_flow_depth_lease(role: str):
@@ -842,6 +847,7 @@ async def arm_emergency_stop():
         _PICK_JOB.abort_event.set()
     if _TEST_PLAY.get("runner") is not None:
         _TEST_PLAY["runner"].abort_event.set()
+    flow_debug.abort_all()                 # 点位调试的定标/到点线程同样收尾
     if STATE.robot:
         await _call(STATE.robot.arm_stop_all)
         try:
@@ -872,6 +878,7 @@ async def lift_info():
 @app.post("/api/lift/move")
 async def lift_move(body: LiftMoveBody):
     _tour_guard()
+    _dbg_body_moved("升降移动")
     if not STATE.robot:
         raise _err("机器人未连接", 409)
     try:
@@ -884,6 +891,7 @@ async def lift_move(body: LiftMoveBody):
 @app.post("/api/lift/velocity")
 async def lift_velocity(body: LiftVelocityBody):
     _tour_guard()
+    _dbg_body_moved("升降移动")
     if not STATE.robot:
         raise _err("机器人未连接", 409)
     try:
@@ -906,6 +914,7 @@ async def lift_stop():
 @app.post("/api/lift/homing")
 async def lift_homing():
     _tour_guard()
+    _dbg_body_moved("升降回零")
     if not STATE.robot:
         raise _err("机器人未连接", 409)
     try:
@@ -930,6 +939,7 @@ async def lift_clear_error():
 @app.post("/api/waist/move")
 async def waist_move(body: WaistBody):
     _tour_guard()
+    _dbg_body_moved("腰关节转动")
     if not STATE.robot:
         raise _err("机器人未连接", 409)
     try:
@@ -1044,6 +1054,7 @@ async def arm_joint_jog(body: JointJogBody):
     if not STATE.robot:
         raise _err("机器人未连接", 409)
     arm = _normalize_arm(body.arm)
+    _dbg_guard(arm)
     if not 0 <= body.joint <= 6:
         raise _err("joint 必须是 0..6")
 
@@ -1451,6 +1462,7 @@ async def chassis_poi_import(body: ChassisPoiImportBody):
 @app.post("/api/chassis/move_to")
 async def chassis_move_to(body: ChassisMoveToBody):
     _tour_guard_chassis()
+    _dbg_body_moved("底盘移动")
     if not STATE.chassis_obj:
         raise _err("底盘未连接", 409)
     mode = int(body.mode or 0)
@@ -1481,6 +1493,7 @@ async def chassis_move_to(body: ChassisMoveToBody):
 @app.post("/api/chassis/joystick")
 async def chassis_joystick(body: ChassisJoystickBody):
     _tour_guard_chassis()
+    _dbg_body_moved("底盘移动")
     if not STATE.chassis_obj:
         raise _err("底盘未连接", 409)
     try:
@@ -1510,6 +1523,7 @@ async def chassis_cancel():
 @app.post("/api/chassis/rotate_to")
 async def chassis_rotate_to(body: ChassisRotateBody):
     _tour_guard_chassis()
+    _dbg_body_moved("底盘转动")
     if not STATE.chassis_obj:
         raise _err("底盘未连接", 409)
     try:
@@ -1522,6 +1536,7 @@ async def chassis_rotate_to(body: ChassisRotateBody):
 @app.post("/api/chassis/go_home")
 async def chassis_go_home(body: ChassisGoHomeBody):
     _tour_guard_chassis()
+    _dbg_body_moved("底盘回桩")
     if not STATE.chassis_obj:
         raise _err("底盘未连接", 409)
     try:
@@ -1682,6 +1697,7 @@ async def chassis_relocalize(body: ChassisRelocalizeBody):
     """底盘页 🔄 自动重定位: 静止重定位,可信区域以当前估计位置为中心。
     起后台任务就返回;进展/结果由前端轮询 /api/chassis/relocalize/status。"""
     _tour_guard_chassis()
+    _dbg_body_moved("底盘重定位")
     if not STATE.chassis_obj:
         raise _err("底盘未连接", 409)
     # 巡逻在跑时不能重定位:新动作会把巡逻当前段顶掉,而巡逻把"动作消失"当成
@@ -2180,6 +2196,7 @@ def _patrol_public(st: dict | None) -> dict:
 @app.post("/api/chassis/patrol/start")
 async def chassis_patrol_start(body: ChassisPatrolBody):
     _tour_guard_active()                  # 协作占着底盘
+    _dbg_body_moved("巡逻启动")
     if not STATE.chassis_obj:
         raise _err("底盘未连接", 409)
     if PATROL["task"] and not PATROL["task"].done():
@@ -2442,6 +2459,7 @@ async def cartesian_jog(body: CartJogBody):
         raise _err("axis 必须是 x/y/z")
     if body.frame not in ("base", "tool"):
         raise _err("frame 必须是 base/tool")
+    _dbg_guard(arm_n)
     deltas = {"x": 0.0, "y": 0.0, "z": 0.0}
     deltas[body.axis] = body.distance
     speed = _speed_of(arm_n, body.speed)
@@ -2491,6 +2509,7 @@ async def cartesian_rotate(body: CartRotateBody):
         raise _err("axis 必须是 rx/ry/rz")
     if body.frame not in ("base", "tool"):
         raise _err("frame 必须是 base/tool")
+    _dbg_guard(arm_n)
     q = _q_deg(arm_n)
     try:
         out = await _call(plan_cartesian_path, arm_n, q,
@@ -2519,6 +2538,7 @@ async def cartesian_move_to(body: CartMoveToBody):
     arm_n = _normalize_arm(body.arm)
     if len(body.pos) != 3 or len(body.rpy) != 3:
         raise _err("pos 和 rpy 必须是 3 元数组")
+    _dbg_guard(arm_n)
     cur = _end_pose(arm_n)
     cur_pos = cur.get("position") or cur.get("pos")
     cur_quat = cur.get("orientation") or cur.get("quat")
@@ -3175,6 +3195,7 @@ async def pick_scan(body: PickScanBody):
     robot = _pick_robot()
     if _FLOW.running:
         raise _err("双臂流水线运行中,请先停流水线", 409)
+    _dbg_guard()
     cfg = pick_store.load_config()
     try:
         out = await _call(scan_once, robot, _PICK_PROVIDER, cfg,
@@ -3206,6 +3227,7 @@ def pick_start(body: PickStartBody):
     robot = _pick_robot()
     if _FLOW.running:
         raise _err("双臂流水线运行中,请先停流水线", 409)
+    _dbg_guard()
     with _PICK_LOCK:
         if _PICK_JOB is not None and not _PICK_JOB._done:
             raise _err("已有吸取任务在跑(先停止或等完成)", 409)
@@ -3252,6 +3274,7 @@ def pick_return():
     robot = _pick_robot()
     if _FLOW.running:
         raise _err("双臂流水线运行中,请先停流水线", 409)
+    _dbg_guard()
     with _PICK_LOCK:
         if _PICK_JOB is not None and not _PICK_JOB._done:
             raise _err("已有吸取任务在跑(先停止或等完成)", 409)
@@ -3375,6 +3398,28 @@ def _flow_guard_moving():
     _tour_guard()      # 协作运行中(含站与站之间): 流水线归协作管,不许手动示教/试跑
 
 
+def _dbg_guard(arm: str | None = None):
+    """点位调试的定标/到点还在走 -> 409(会动臂的入口都过这一道;调试会话
+    自己的「停」不走这里)。arm=None 看两条臂。"""
+    try:
+        flow_debug.check_idle(arm)
+    except flow_debug.DebugBusy as e:
+        raise _err(str(e), 409) from None
+
+
+def _flow_record_pose(arm: str, q, pos, quat):
+    """示教端点落盘前: 点位调试带 Δ 时把当前位姿换回示教系(没调试=原样)。
+    返回 (关节, 末端位姿, 说明);回程校验不过 400,调试动作执行中 409。"""
+    try:
+        return flow_debug.adapt_record(arm, q, {
+            "position": [float(v) for v in pos],
+            "orientation": [float(v) for v in quat]})
+    except flow_debug.DebugBusy as e:
+        raise _err(str(e), 409) from None
+    except ValueError as e:
+        raise _err(str(e), 400) from None
+
+
 @app.get("/api/flow/config")
 def flow_config_get():
     return _flow_config_payload()
@@ -3392,6 +3437,8 @@ def _flow_config_payload() -> dict:
         "pick_scan_pose": bool(pick_store.load_config().get("scan_pose")),
         "flows": {"active": flow_store.active_flow(),
                   "list": flow_store.list_flows()},
+        # 点位调试状态(各臂会话/哪些臂启动流水线会做 PBVS);界面据此出路点行的「到这」
+        "debug": flow_debug.brief(cfg),
     }
 
 
@@ -3556,11 +3603,9 @@ def flow_teach_waypoint(body: FlowArmActionBody):
     pos, quat = ep.get("position"), ep.get("orientation")
     if not q or not pos or not quat:
         raise _err("读取当前关节/位姿失败(臂未上电?)", 502)
+    q, pose, dbg = _flow_record_pose(arm, q, pos, quat)
     try:
-        wp = flow_store.record_waypoint(arm, body.action, q,
-                                        {"position": [float(v) for v in pos],
-                                         "orientation": [float(v)
-                                                         for v in quat]},
+        wp = flow_store.record_waypoint(arm, body.action, q, pose,
                                         bin=b, low=low)
     except ValueError as e:
         raise _err(str(e), 400)
@@ -3570,7 +3615,8 @@ def flow_teach_waypoint(body: FlowArmActionBody):
     else:      # 与引入分层放料之前同口径: 左仓=waypoints,右仓=右仓尾段
         count = (len((a.get("bins") or {}).get("tail") or []) if b == "R"
                  else len(a["waypoints"]))
-    return {"ok": True, "waypoint": wp, "bin": b, "low": low, "count": count}
+    return {"ok": True, "waypoint": wp, "bin": b, "low": low, "count": count,
+            "debug": dbg}
 
 
 @app.post("/api/flow/teach/waypoint/delete")
@@ -3602,15 +3648,13 @@ def flow_teach_waypoint_overwrite(body: FlowWpDelBody):
     pos, quat = ep.get("position"), ep.get("orientation")
     if not q or not pos or not quat:
         raise _err("读取当前关节/位姿失败(臂未上电?)", 502)
+    q, pose, dbg = _flow_record_pose(arm, q, pos, quat)
     try:
         wp = flow_store.overwrite_waypoint(
-            arm, body.action, body.index, q,
-            {"position": [float(v) for v in pos],
-             "orientation": [float(v) for v in quat]},
-            bin=b, low=low)
+            arm, body.action, body.index, q, pose, bin=b, low=low)
     except ValueError as e:
         raise _err(str(e), 400)
-    return {"ok": True, "waypoint": wp}
+    return {"ok": True, "waypoint": wp, "debug": dbg}
 
 
 @app.post("/api/flow/teach/waypoint/move")
@@ -3736,11 +3780,14 @@ def flow_action_play(body: FlowArmActionBody):
         if th is not None and th.is_alive():
             raise _err("已有试跑在执行(先停止)", 409)
         arm = _flow_arm(body.arm)
+        _dbg_guard(arm)
         runner = FlowRunner()               # 一次性上下文:不碰相机/交接
         runner.robot = robot
         runner.cfg = flow_store.load_config()
         runner.runlog = flow_runlog.RunLogger(tag=f"play_{arm}")  # 试跑日志册
         loop = ArmLoop(runner, arm)
+        # 点位调试带 Δ 时: 这次试跑走平移后的关节(其余不变)
+        dbg_shift = flow_debug.inject_shift(arm, loop)
         try:
             flow_store._action(runner.cfg, arm, body.action)   # 槽位校验
         except ValueError as e:
@@ -3755,7 +3802,7 @@ def flow_action_play(body: FlowArmActionBody):
         _TEST_PLAY = {"runner": runner, "loop": loop, "thread": th}
         th.start()
     return {"ok": True, "arm": arm, "action": body.action, "bin": bin,
-            "low": low}
+            "low": low, "debug_shift": dbg_shift}
 
 
 @app.post("/api/flow/action/play/stop")
@@ -3862,6 +3909,7 @@ async def flow_align_goto(body: FlowAlignBody):
     which = body.which if body.which in ("align", "align2") else "align"
     if which == "align2" and arm != "armright":
         raise _err("align2(料仓)只有右臂有", 400)
+    _dbg_guard(arm)
     try:
         return await _call(goto_align_ref, robot, _FLOW.cameras,
                            _FLOW.finder, arm, which)
@@ -3888,6 +3936,7 @@ async def flow_align_fix(body: FlowAlignBody):
     which = body.which if body.which in ("align", "align2") else "align"
     if which == "align2" and arm != "armright":
         raise _err("align2(料仓)只有右臂有", 400)
+    _dbg_guard(arm)
     try:
         return await _call(fix_align_gate, robot, _FLOW, arm, which)
     except FileNotFoundError as e:
@@ -3959,6 +4008,8 @@ async def flow_start(body: FlowStartBody):
     # 相机(不去抢物料检测页的深度租约) —— 只有升降/推杆按流水线真实时序动
     cut_test = body.arms == "cutter"
     _tour_guard_active()         # 协作期间流水线归协作管(运行/暂停都不许手动起)
+    _dbg_guard()                 # 点位调试的定标/到点还在走: 不许启动
+    flow_debug.exit_all("流水线启动")   # 空闲的调试会话随之结束(流水线会重新定标)
     robot = None if cut_test else _pick_robot()
     if _PICK_JOB is not None and not _PICK_JOB._done:
         raise _err("一步到位任务运行中,先停止再启动流水线", 409)
@@ -4023,6 +4074,107 @@ def flow_manual_check_resume(body: Optional[FlowManualResumeBody] = None):
     轮次不丢。没在挂起时是空操作。body 可省略或 {}。"""
     body = body or FlowManualResumeBody()
     return _FLOW.resume_manual_check(body.signal_id, note=body.note or "")
+
+
+# ── 点位调试(2026-12-22): 逐点停到含启动 Δ 的实跑位置 → 微调 → 扣 Δ 记录 ──
+# 逻辑都在 flow_debug.py;这里的端点只做前置检查与错误码转换。
+class FlowDbgStartBody(FlowArmBody):
+    # None=按方案配置(这一臂启动流水线时会做启动 PBVS 就带);
+    # False=不开 PBVS: 臂不动、Δ=0,到点/覆盖都是原示教点(第一次录位置用)
+    pbvs: Optional[bool] = None
+
+
+class FlowDbgGotoBody(FlowWpDelBody):
+    pass            # arm / action / bin / low / index: 与「覆盖」同一套字段
+
+
+def _dbg_call(fn, *args):
+    try:
+        return fn(*args)
+    except flow_debug.DebugBusy as e:
+        raise _err(str(e), 409) from None
+    except ValueError as e:
+        raise _err(str(e), 400) from None
+
+
+def _dbg_chassis_idle():
+    """底盘有动作正在进行就不许做点位调试: 定标锁存的 Δ 只在整机静止时成立,
+    行驶中动臂也不安全(与协作启动的前置检查同一判据)。底盘没连接=不查。"""
+    ch = STATE.chassis_obj
+    if ch is None:
+        return
+    try:
+        cur = ch.get_current_action()
+    except SlamtecError as e:
+        raise _err(f"底盘无响应,无法确认整机是否静止: {e}", 409) from None
+    if cur:
+        raise _err("底盘有动作正在进行,先取消(点位调试要求整机静止)", 409)
+
+
+def _dbg_body_moved(what: str):
+    """底盘/升降/腰就要动了: 调试动作正在走就拒(409);空闲的调试会话当场作废并把
+    原因留给页面提示 —— 锁存的启动 Δ 只在整机不动时成立。这是确定性的判据,
+    不靠底盘地图位姿(那是激光定位的估计量,整机静止时也会自己修正 —— 12-22
+    13:09 会话被它误杀过一次)。"""
+    _dbg_guard()
+    flow_debug.exit_all(
+        f"{what},定标时锁存的启动 Δ 已失效 —— 整机停稳后重新「开始调试」",
+        quiet=False)
+
+
+@app.post("/api/flow/debug/start")
+def flow_debug_start(body: FlowDbgStartBody):
+    """开始(或重新开始)该臂的点位调试。带 PBVS: 臂回观察位按流水线同一段
+    代码做启动定标(约十秒,臂会动),之后「到这」停在含 Δ 的实跑位置、
+    「覆盖」自动扣掉 Δ 再存;不开 PBVS: 臂不动、Δ=0。定标在后台,立即返回。"""
+    _flow_guard_moving()
+    _tour_guard_active()
+    th = _TEST_PLAY.get("thread")
+    if th is not None and th.is_alive():
+        raise _err("试跑执行中,先停止", 409)
+    if _PICK_JOB is not None and not _PICK_JOB._done:
+        raise _err("一步到位任务运行中,先停止", 409)
+    arm = _flow_arm(body.arm)
+    _dbg_chassis_idle()
+    return _dbg_call(flow_debug.start, arm, _pick_robot(), _FLOW, body.pbvs)
+
+
+@app.post("/api/flow/debug/goto")
+def flow_debug_goto(body: FlowDbgGotoBody):
+    """「到这」: 走到该路点含 Δ 的实跑位置并停住(臂在上一点就只走这一段,
+    否则从点 1 顺走;不触发真空、不做到点等待)。运动在后台,立即返回。"""
+    _flow_guard_moving()
+    arm = _flow_arm(body.arm)
+    _dbg_chassis_idle()
+    low = _flow_low(arm, body.action, body.low, body.level)
+    return _dbg_call(flow_debug.goto, arm, body.action,
+                     _flow_bin(body.bin), low, body.index)
+
+
+@app.post("/api/flow/debug/stop")
+def flow_debug_stop(body: FlowArmBody):
+    """软停调试动作: 走完当前这一段就停(会话保留)。"""
+    return flow_debug.stop(_flow_arm(body.arm))
+
+
+@app.post("/api/flow/debug/exit")
+def flow_debug_exit(body: FlowArmBody):
+    """结束该臂的点位调试(正在走的动作请求软停;锁存的 Δ 作废)。"""
+    return flow_debug.exit(_flow_arm(body.arm))
+
+
+@app.post("/api/flow/debug/adopt")
+def flow_debug_adopt(body: FlowArmBody):
+    """左臂沿用右臂调试会话定标出的 Δ(方案里勾了『左臂沿用右臂启动误差』
+    且右臂已带 PBVS 进调试时用;臂不动)。"""
+    return _dbg_call(flow_debug.adopt, _flow_arm(body.arm))
+
+
+@app.get("/api/flow/debug/status")
+def flow_debug_status():
+    """各臂调试会话状态(界面 1Hz 轮询): Δ、每行路点的实跑位置、
+    臂当前位与到目标点的偏差。"""
+    return flow_debug.brief()
 
 
 @app.get("/api/flow/status")
@@ -4108,6 +4260,12 @@ def _tour_start_flow(rounds: int) -> dict:
     if int(rounds) <= 0:
         # 硬闸: 流水线自己的语义里 rounds=0/None = 连续不限轮,0 绝不能传下去
         raise RuntimeError("每站流水线轮次为 0(只到位不跑流水线),不应启动流水线")
+    # 点位调试: 定标/到点还在走就不启动;空闲的调试会话随之结束(与 flow_start 同款)
+    try:
+        flow_debug.check_idle()
+    except flow_debug.DebugBusy as e:
+        raise RuntimeError(str(e)) from None
+    flow_debug.exit_all("流水线启动")
     # 裁剪机构预检 + 不在位先归位(与流水线页 ▶ 同一道, 2026-12-09): 不过
     # 抛 ValueError,由协作线程当"流水线启动失败"暂停;底盘已到站、臂还没动
     pf = _cutter_preflight()
@@ -4186,6 +4344,10 @@ def _tour_precheck(cfg: dict) -> dict:
         th = _TEST_PLAY.get("thread")
         if th is not None and th.is_alive():
             missing.append("单动作试跑正在进行,先停止")
+        try:
+            flow_debug.check_idle()
+        except flow_debug.DebugBusy as e:
+            missing.append(str(e))
         if PATROL["task"] and not PATROL["task"].done():
             missing.append("巡逻队列正在运行,先停止")
         cur = None
@@ -4293,6 +4455,7 @@ async def tour_pose_play(body: TourPoseBody):
     th = _TEST_PLAY.get("thread")
     if th is not None and th.is_alive():
         raise _err("单动作试跑正在进行,先停止", 409)
+    _dbg_guard()
     if not STATE.robot:
         raise _err("机器人未连接", 409)
     try:
@@ -4366,6 +4529,7 @@ async def tour_start(body: TourStartBody):
     except SlamtecError as e:
         warnings.append(f"星标列表读取失败({e}),沿用保存的坐标")
     try:
+        flow_debug.exit_all("底盘流水线协作启动")   # 要在站间行驶: 调试锁存的 Δ 作废
         return _TOUR.start(stations, settings,
                            _tour_deps(tour_store.stop_only(settings)),
                            cfg["poses"], warnings)

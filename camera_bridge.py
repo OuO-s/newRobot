@@ -202,6 +202,32 @@ ARM_PROXY = {"client": None, "err": "", "sem": threading.Semaphore(2),
              "speed_last": {}, "cfg": None}
 
 
+def _install_action_client_race_fix() -> None:
+    """给厂商 ArmClient 用的 rclpy ActionClient 装应答竞态修补(action_client_race_fix.py)。
+
+    Humble rclpy 的 ActionClient 先 publish 后登记,回执可能被本进程的应答线程抢在
+    登记之前当"多出来的"丢弃 → 调用方空等到 60s 超时,表现为一条臂走完当前动作后
+    原地停 60s 再自己继续(2026-11-06 起线上累计 30+ 次)。装不上不影响运动:
+    打一行后照旧用原版(只是那个竞态没修)。"""
+    try:
+        import fd_arm_api.arm_client as ac
+        try:
+            from action_client_race_fix import install
+        except ImportError:                 # 脚本目录不在 sys.path 时按文件位置加载
+            import importlib.util as ilu
+            spec = ilu.spec_from_file_location(
+                "action_client_race_fix",
+                os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             "action_client_race_fix.py"))
+            mod = ilu.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            install = mod.install
+        install(ac, log=lambda s: print(s, flush=True))
+        print("ARM_PROXY_RACE_FIX installed", flush=True)
+    except Exception as e:                                # noqa: BLE001
+        print(f"ARM_PROXY_RACE_FIX_UNAVAILABLE {type(e).__name__}: {e}", flush=True)
+
+
 def _arm_client():
     """惰性初始化 fd_arm_api.ArmClient(自带节点+自旋线程;失败只试一次)。"""
     if ARM_PROXY["client"] is not None or ARM_PROXY["err"]:
@@ -213,6 +239,7 @@ def _arm_client():
             ARM_PROXY["cfg"] = get_config()
         except Exception:                                # noqa: BLE001
             ARM_PROXY["cfg"] = None
+        _install_action_client_race_fix()   # 须在构造之前: ArmClient 用模块里的 ActionClient 建客户端
         ARM_PROXY["client"] = ArmClient(node=None)
         print("ARM_PROXY_READY fd_arm_api client online", flush=True)
     except Exception as e:                               # noqa: BLE001

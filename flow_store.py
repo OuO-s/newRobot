@@ -853,10 +853,16 @@ def overwrite_waypoint(arm: str, action: str, index: int, joints_deg: list,
     wps = _teach_wps(_action(cfg, arm, action), action, bin, low)
     if not (0 <= index < len(wps)):
         raise ValueError(f"路点序号 {index} 越界(共 {len(wps)} 个)")
+    old = wps[index]
     wp = {"joints_deg": [round(float(v), 3) for v in joints_deg],
           "end_pose": end_pose,
-          "created": wps[index].get("created"),
+          "created": old.get("created"),
           "updated": time.strftime("%Y-%m-%d %H:%M:%S")}
+    # 覆盖只换位姿: 该点的 ●中点标记 / ⏱到点等待 原样带着(2026-12-22;
+    # 此前新建 dict 没带上,覆盖一次就悄悄丢 —— 点位调试里覆盖会很频繁)
+    for k in ("center", "wait_s"):
+        if k in old:
+            wp[k] = old[k]
     wps[index] = wp
     save_config(cfg)
     return wp

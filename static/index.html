@@ -566,6 +566,10 @@
             B1 末点、B3 末点各记录一次。参考只记一次,之后改路点不用重记
             (只有挪码/换码才要重记)。</li>
           <li><b>单动作试跑</b>:每个动作行 ▶试跑;到位后点"测试 PBVS 对准"看 Δ 与 PASS;想真修一下验证 PBVS 准不准 → 『⚡ 回观察位并修正』(回观察位→实际修正→复测,修完停在那看效果)。</li>
+          <li><b>调点位(点位调试)</b>: 臂卡顶部「开始调试·带 PBVS」—— 臂回观察位做一次启动定标(与流水线启动时
+            是同一段过程,约十秒),之后每个路点行的「到这」停在<b>实跑位置</b>(含启动 Δ;停在上一点就只走这一段),
+            用调试栏里的点动微调后点「覆盖」,自动把 Δ 扣掉再存(下次定标后臂就回到你记录的位置)。
+            第一次录位置、还没录参考时用「开始调试·不开 PBVS」。定标之后整机(底盘/升降/腰)不能挪,挪了调试会话自动失效。</li>
           <li><b>联调</b>:勾"单步确认模式" → ▶启动,每步看一眼点"确认本步";
             也可先 ▶左臂测试 / ▶右臂测试(各只跑 1 个循环自动停,不等另一臂,
             前置检查也只查该臂 —— 左臂跑 料筐→中间件,右臂跑 中间件→料仓)。</li>
@@ -795,6 +799,47 @@
           <label title="勾选=扫描时判出『袋头朝下』(头尾颠倒、同一面朝上)的袋后,吸取照常,A2 点1→点2 这一段里只把 J7 转 −180°(J7 负向)把它转正: J7 轴就是吸嘴轴,吸嘴位置不动、其余关节照示教走,不加点不单独停顿;放完回 A1 时 J7 随关节回放自动转回。只对检测到颠倒的袋生效。腕部相机会跟着甩到吸嘴另一侧(离吸嘴轴约 89mm)—— 首次实跑请低速,确认那一侧与袋两端扫过的范围内没有遮挡。按方案独立保存,改完对下次启动生效"><input type="checkbox" id="flUprightL" /> 颠倒袋自动转正(A2 点1→点2 只转 J7)</label>
           <span class="muted" id="flUprightInfo"></span>
         </div>
+        <!-- 点位调试(2026-12-22): 逐点停到含启动 Δ 的实跑位置 → 微调 → 扣 Δ 记录。
+             内容由 app.js flDbgRender 填;网页服务还没重启到新版(配置载荷里没有 debug 块)时整条栏不出 -->
+        <div id="flDbgL" style="display:none;border:1px dashed #6db4ff;border-radius:6px;padding:6px 10px;margin:6px 0;font-size:13px;">
+          <div class="row" style="margin:0;gap:8px;">
+            <b>点位调试</b>
+            <button data-op="dbgstart" data-arm="armleft" data-pbvs="1" title="按流水线同一段代码先做一次启动 PBVS 定标(臂回观察位 → 测码 → 修正,约十秒,臂会动),之后每个路点的「到这」停在含 Δ 的实跑位置、「覆盖」自动扣掉 Δ 再存">开始调试·带 PBVS</button>
+            <button data-op="dbgstart" data-arm="armleft" data-pbvs="0" title="不做 PBVS: 臂不动、Δ=0,「到这」停在原示教点、「覆盖」按当前位姿原样记 —— 第一次录位置、还没录参考时用这个">开始调试·不开 PBVS</button>
+            <button data-op="dbgrecal" data-arm="armleft" hidden title="重新做一次启动 PBVS 定标(臂会动)">重新定标</button>
+            <button data-op="dbgadopt" data-arm="armleft" hidden title="沿用右臂调试会话定标出的 Δ(方案里勾了『左臂沿用右臂启动误差』时用;臂不动)">沿用右臂Δ</button>
+            <button data-op="dbgstop" data-arm="armleft" hidden title="走完当前这一段就停(会话保留)">停</button>
+            <button data-op="dbgexit" data-arm="armleft" hidden title="结束点位调试(正在走的动作请求软停;锁存的 Δ 作废)">退出调试</button>
+          </div>
+          <div id="flDbgStateL" class="muted" style="margin:2px 0 0;"></div>
+          <div id="flDbgPadL" hidden>
+            <div class="row" style="margin:6px 0 0;gap:8px;">
+              <label title="每点一下移动的距离(小于 1mm 低于运动分辨率,接口会拒)">平移步距
+                <select id="flDbgStepL"><option value="1">1 mm</option><option value="2" selected>2 mm</option><option value="5">5 mm</option><option value="10">10 mm</option></select></label>
+              <label title="基座系=沿机械臂基座的 X/Y/Z(本机 Y 是上下、Z 是横向);工具系=沿末端自己的轴(工具 Z 是吸嘴/夹爪的进给方向)">坐标系
+                <select id="flDbgFrameL"><option value="base">基座系</option><option value="tool">工具系</option></select></label>
+              <label title="每点一下转过的角度">旋转步距
+                <select id="flDbgRotL"><option value="1">1°</option><option value="5">5°</option></select></label>
+              <span class="muted">点动到位后, 点该路点行的「覆盖」记录(调试中自动扣 Δ)</span>
+            </div>
+            <div class="row" style="margin:4px 0 0;gap:4px;">
+              <button class="jog-btn" data-op="dbgjog" data-arm="armleft" data-key="x-" title="沿所选坐标系的 X">X-</button>
+              <button class="jog-btn" data-op="dbgjog" data-arm="armleft" data-key="x+" title="沿所选坐标系的 X">X+</button>
+              <button class="jog-btn" data-op="dbgjog" data-arm="armleft" data-key="y-" title="Y">Y-</button>
+              <button class="jog-btn" data-op="dbgjog" data-arm="armleft" data-key="y+" title="Y">Y+</button>
+              <button class="jog-btn" data-op="dbgjog" data-arm="armleft" data-key="z-" title="Z">Z-</button>
+              <button class="jog-btn" data-op="dbgjog" data-arm="armleft" data-key="z+" title="Z">Z+</button>
+              <button class="jog-btn" data-op="dbgjog" data-arm="armleft" data-key="rx-" title="绕所选坐标系的 X 轴">RX-</button>
+              <button class="jog-btn" data-op="dbgjog" data-arm="armleft" data-key="rx+" title="绕所选坐标系的 X 轴">RX+</button>
+              <button class="jog-btn" data-op="dbgjog" data-arm="armleft" data-key="ry-" title="绕 Y 轴">RY-</button>
+              <button class="jog-btn" data-op="dbgjog" data-arm="armleft" data-key="ry+" title="绕 Y 轴">RY+</button>
+              <button class="jog-btn" data-op="dbgjog" data-arm="armleft" data-key="rz-" title="绕 Z 轴">RZ-</button>
+              <button class="jog-btn" data-op="dbgjog" data-arm="armleft" data-key="rz+" title="绕 Z 轴">RZ+</button>
+            </div>
+            <div id="flDbgReadL" class="muted" style="margin:4px 0 0;"></div>
+          </div>
+          <pre id="flDbgLogL" class="posebox" hidden style="max-height:120px;margin:6px 0 0;"></pre>
+        </div>
         <div id="flActsLeft"></div>
         <p class="muted" style="margin:6px 0 0;">左臂 PBVS 的启停/码参数/参考记录测试都在上方
           <b>「PBVS 参考(每臂一处)」</b>卡片。</p>
@@ -828,6 +873,47 @@
             右仓列空=该动作两仓走同一路线。改完对下次启动生效。<br>
             B4 另有『分层放料』: 原点位就是高位(默认);勾选后每次到该仓(每仓轮数 K 为一组)的第 1 轮改走单独示教的低位点,
             其余轮走高位的原点位,左右仓分别启用(见 B4 动作块内)。</span>
+        </div>
+        <!-- 点位调试(2026-12-22): 逐点停到含启动 Δ 的实跑位置 → 微调 → 扣 Δ 记录。
+             内容由 app.js flDbgRender 填;网页服务还没重启到新版(配置载荷里没有 debug 块)时整条栏不出 -->
+        <div id="flDbgR" style="display:none;border:1px dashed #6db4ff;border-radius:6px;padding:6px 10px;margin:6px 0;font-size:13px;">
+          <div class="row" style="margin:0;gap:8px;">
+            <b>点位调试</b>
+            <button data-op="dbgstart" data-arm="armright" data-pbvs="1" title="按流水线同一段代码先做一次启动 PBVS 定标(臂回观察位 → 测码 → 修正,约十秒,臂会动),之后每个路点的「到这」停在含 Δ 的实跑位置、「覆盖」自动扣掉 Δ 再存">开始调试·带 PBVS</button>
+            <button data-op="dbgstart" data-arm="armright" data-pbvs="0" title="不做 PBVS: 臂不动、Δ=0,「到这」停在原示教点、「覆盖」按当前位姿原样记 —— 第一次录位置、还没录参考时用这个">开始调试·不开 PBVS</button>
+            <button data-op="dbgrecal" data-arm="armright" hidden title="重新做一次启动 PBVS 定标(臂会动)">重新定标</button>
+            <button data-op="dbgadopt" data-arm="armright" hidden title="沿用右臂调试会话定标出的 Δ(方案里勾了『左臂沿用右臂启动误差』时用;臂不动)">沿用右臂Δ</button>
+            <button data-op="dbgstop" data-arm="armright" hidden title="走完当前这一段就停(会话保留)">停</button>
+            <button data-op="dbgexit" data-arm="armright" hidden title="结束点位调试(正在走的动作请求软停;锁存的 Δ 作废)">退出调试</button>
+          </div>
+          <div id="flDbgStateR" class="muted" style="margin:2px 0 0;"></div>
+          <div id="flDbgPadR" hidden>
+            <div class="row" style="margin:6px 0 0;gap:8px;">
+              <label title="每点一下移动的距离(小于 1mm 低于运动分辨率,接口会拒)">平移步距
+                <select id="flDbgStepR"><option value="1">1 mm</option><option value="2" selected>2 mm</option><option value="5">5 mm</option><option value="10">10 mm</option></select></label>
+              <label title="基座系=沿机械臂基座的 X/Y/Z(本机 Y 是上下、Z 是横向);工具系=沿末端自己的轴(工具 Z 是吸嘴/夹爪的进给方向)">坐标系
+                <select id="flDbgFrameR"><option value="base">基座系</option><option value="tool">工具系</option></select></label>
+              <label title="每点一下转过的角度">旋转步距
+                <select id="flDbgRotR"><option value="1">1°</option><option value="5">5°</option></select></label>
+              <span class="muted">点动到位后, 点该路点行的「覆盖」记录(调试中自动扣 Δ)</span>
+            </div>
+            <div class="row" style="margin:4px 0 0;gap:4px;">
+              <button class="jog-btn" data-op="dbgjog" data-arm="armright" data-key="x-" title="沿所选坐标系的 X">X-</button>
+              <button class="jog-btn" data-op="dbgjog" data-arm="armright" data-key="x+" title="沿所选坐标系的 X">X+</button>
+              <button class="jog-btn" data-op="dbgjog" data-arm="armright" data-key="y-" title="Y">Y-</button>
+              <button class="jog-btn" data-op="dbgjog" data-arm="armright" data-key="y+" title="Y">Y+</button>
+              <button class="jog-btn" data-op="dbgjog" data-arm="armright" data-key="z-" title="Z">Z-</button>
+              <button class="jog-btn" data-op="dbgjog" data-arm="armright" data-key="z+" title="Z">Z+</button>
+              <button class="jog-btn" data-op="dbgjog" data-arm="armright" data-key="rx-" title="绕所选坐标系的 X 轴">RX-</button>
+              <button class="jog-btn" data-op="dbgjog" data-arm="armright" data-key="rx+" title="绕所选坐标系的 X 轴">RX+</button>
+              <button class="jog-btn" data-op="dbgjog" data-arm="armright" data-key="ry-" title="绕 Y 轴">RY-</button>
+              <button class="jog-btn" data-op="dbgjog" data-arm="armright" data-key="ry+" title="绕 Y 轴">RY+</button>
+              <button class="jog-btn" data-op="dbgjog" data-arm="armright" data-key="rz-" title="绕 Z 轴">RZ-</button>
+              <button class="jog-btn" data-op="dbgjog" data-arm="armright" data-key="rz+" title="绕 Z 轴">RZ+</button>
+            </div>
+            <div id="flDbgReadR" class="muted" style="margin:4px 0 0;"></div>
+          </div>
+          <pre id="flDbgLogR" class="posebox" hidden style="max-height:120px;margin:6px 0 0;"></pre>
         </div>
         <div id="flActsRight"></div>
         <p class="muted" style="margin:6px 0 0;">动作之间想插夹爪操作(开合到目标值再等一会)→ 用下方
@@ -1184,6 +1270,6 @@
   </main>
 
   <div id="toast" class="toast"></div>
-  <script src="/static/app.js?v=20261215-calpar"></script>
+  <script src="/static/app.js?v=20261222-wpdebug"></script>
 </body>
 </html>
